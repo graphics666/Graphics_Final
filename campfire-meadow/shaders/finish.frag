@@ -1,28 +1,82 @@
 #version 430 core
 layout(binding=9) uniform sampler2D frame;
+layout(binding=10) uniform sampler2D bloomTex;
 uniform vec2 resolution;
 out vec4 color;
-float luma(vec3 c){return dot(c,vec3(.299,.587,.114));}
-vec3 antialias(vec2 uv) {
-    vec2 px=1./resolution;
-    vec3 center=textureLod(frame,uv,0.).rgb;
-    float nw=luma(textureLod(frame,uv+px*vec2(-1,1),0.).rgb);
-    float ne=luma(textureLod(frame,uv+px,0.).rgb);
-    float sw=luma(textureLod(frame,uv-px,0.).rgb);
-    float se=luma(textureLod(frame,uv+px*vec2(1,-1),0.).rgb);
-    float low=min(luma(center),min(min(nw,ne),min(sw,se)));
-    float high=max(luma(center),max(max(nw,ne),max(sw,se)));
-    if(high-low<max(.005,high*.09))return center;
-    vec2 dir=vec2(-nw-ne+sw+se,nw+sw-ne-se);
-    dir=clamp(dir/(min(abs(dir.x),abs(dir.y))+.04*(nw+ne+sw+se)+.002),-4.,4.)*px;
-    return .5*(textureLod(frame,uv-dir*.24,0.).rgb+textureLod(frame,uv+dir*.24,0.).rgb);
+
+// AgX Cinema Tone Mapping (preserves fire orange/red saturation & rich nocturnal blue depth)
+vec3 agxDefaultContrastApprox(vec3 x) {
+    vec3 x2 = x * x;
+    vec3 x4 = x2 * x2;
+    return + 15.5     * x4 * x2
+           - 40.14    * x4 * x
+           + 31.96    * x4
+           - 6.868    * x2 * x
+           + 0.4298   * x2
+           + 0.1191   * x
+           - 0.00232;
 }
-void main(){
-    vec2 uv=gl_FragCoord.xy/resolution;
-    vec3 c=antialias(uv);
-    vec3 halo=.032*textureLod(frame,uv,4.).rgb+.035*textureLod(frame,uv,6.).rgb+.037*textureLod(frame,uv,7.).rgb;
-    c=(c+halo)*(.96-.075*dot(uv-.5,uv-.5));
-    // Keep amber and red distinct as the high-luminance cores roll into white.
-    c=c*(2.51*c+.03)/(c*(2.43*c+.59)+.14);
-    color=vec4(pow(clamp(c,0.,1.),vec3(1./2.2)),1);
+
+vec3 agxToneMap(vec3 val) {
+    const mat3 agxMat = mat3(
+        0.842479062253094,  0.0423282422610123, 0.0423756549057051,
+        0.0784335999999992, 0.878468636469772,  0.0784336,
+        0.0792237451477643, 0.0791661274605434, 0.879142973793104
+    );
+    const mat3 agxMatInv = mat3(
+         1.19687900512017,   -0.0528968517574562, -0.0529716355144438,
+        -0.0980208811401368,  1.15190312990417,   -0.0980434501171241,
+        -0.0990297440797205, -0.0989611768448433,  1.15107367264116
+    );
+    const float minEv = -12.47393;
+    const float maxEv = 4.026069;
+
+    val = max(val, vec3(1e-6));
+    val = agxMat * val;
+    val = clamp(log2(val), minEv, maxEv);
+    val = (val - minEv) / (maxEv - minEv);
+    val = agxDefaultContrastApprox(val);
+    // Rich cinema night contrast: crisp shadow toe + warm saturation without crushing detail
+    float luma = dot(val, vec3(.2126, .7152, .0722));
+    val = mix(vec3(luma), val, 1.15);
+    val = pow(max(val, vec3(0.0)), vec3(1.16));
+    val = agxMatInv * val;
+    return clamp(val, 0.0, 1.0);
+}
+
+// Gentle FidelityFX-style Contrast-Adaptive Micro-Sharpening for crisp grass, bark & ridges
+vec3 microSharpen(vec2 uv, float amount) {
+    vec2 px = 1.0 / resolution;
+    vec3 c = texture(frame, uv).rgb;
+    vec3 n = texture(frame, uv + vec2(0.0, px.y)).rgb;
+    vec3 s = texture(frame, uv - vec2(0.0, px.y)).rgb;
+    vec3 e = texture(frame, uv + vec2(px.x, 0.0)).rgb;
+    vec3 w = texture(frame, uv - vec2(px.x, 0.0)).rgb;
+    vec3 mn = min(c, min(min(n, s), min(e, w)));
+    vec3 mx = max(c, max(max(n, s), max(e, w)));
+    vec3 sharp = clamp(c + (c * 4.0 - (n + s + e + w)) * amount, mn * .82, mx * 1.18);
+    return max(sharp, vec3(0.0));
+}
+
+float ditherHash(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * .1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z) - .5;
+}
+
+void main() {
+    vec2 uv = gl_FragCoord.xy / resolution;
+    vec3 hdr = microSharpen(uv, .18);
+    vec3 bloom = texture(bloomTex, uv).rgb;
+    hdr += bloom * .26;
+
+    // Subtle cinema lens vignette & exposure balance
+    vec2 dv = uv - .5;
+    float vig = 1.0 - .14 * dot(dv, dv);
+    hdr *= 1.08 * vig;
+
+    vec3 mapped = agxToneMap(hdr);
+    // Ultra-fine perceptual film dither eliminates 8-bit dark night-sky banding
+    mapped += ditherHash(gl_FragCoord.xy) * (1.2 / 255.0);
+    color = vec4(clamp(mapped, 0.0, 1.0), 1.0);
 }

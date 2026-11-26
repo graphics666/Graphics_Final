@@ -1,0 +1,162 @@
+#version 430 core
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+layout(rgba16f, binding = 0) writeonly uniform image3D u_OutTex;
+uniform int u_Mode; // 0 = 128^3 Pyrocumulus Cauliflower Atlas, 1 = 64^3 3D Curl, 2 = 128^3 Crinkly Billow & Flame Atlas
+uniform int u_Size;
+
+vec3 hash33(vec3 p) {
+    p = fract(p * vec3(0.1031, 0.1030, 0.0973));
+    p += dot(p, p.yxz + 33.33);
+    return fract((p.xxy + p.yxx) * p.zyx);
+}
+
+// Clean tileable 3D Gradient Perlin Noise in [-1, 1]
+float perlinTile(vec3 p, float period) {
+    vec3 pi = floor(p);
+    vec3 pf = fract(p);
+    vec3 u = pf * pf * pf * (pf * (pf * 6.0 - 15.0) + 10.0);
+
+    float n000 = dot(hash33(mod(pi + vec3(0,0,0), period)) * 2.0 - 1.0, pf - vec3(0,0,0));
+    float n100 = dot(hash33(mod(pi + vec3(1,0,0), period)) * 2.0 - 1.0, pf - vec3(1,0,0));
+    float n010 = dot(hash33(mod(pi + vec3(0,1,0), period)) * 2.0 - 1.0, pf - vec3(0,1,0));
+    float n110 = dot(hash33(mod(pi + vec3(1,1,0), period)) * 2.0 - 1.0, pf - vec3(1,1,0));
+    float n001 = dot(hash33(mod(pi + vec3(0,0,1), period)) * 2.0 - 1.0, pf - vec3(0,0,1));
+    float n101 = dot(hash33(mod(pi + vec3(1,0,1), period)) * 2.0 - 1.0, pf - vec3(1,0,1));
+    float n011 = dot(hash33(mod(pi + vec3(0,1,1), period)) * 2.0 - 1.0, pf - vec3(0,1,1));
+    float n111 = dot(hash33(mod(pi + vec3(1,1,1), period)) * 2.0 - 1.0, pf - vec3(1,1,1));
+
+    float nx00 = mix(n000, n100, u.x);
+    float nx10 = mix(n010, n110, u.x);
+    float nx01 = mix(n001, n101, u.x);
+    float nx11 = mix(n011, n111, u.x);
+    return clamp(mix(mix(nx00, nx10, u.y), mix(nx01, nx11, u.y), u.z) * 1.68, -1.0, 1.0);
+}
+
+// Tightly-packed Convex Cauliflower Dome:
+// Neighboring domes press directly against each other and meet at sharp V-crevices (no flat dead zones!),
+// subtly warped by 3D Perlin noise so every dome is an organic, round cauliflower head.
+float cumulusDome(vec3 uv, float freq, vec3 seedOff, vec3 warp) {
+    vec3 p = (uv + warp) * freq;
+    vec3 id = floor(p);
+    vec3 f = fract(p);
+    float minD2 = 10.0;
+    for (int z = -1; z <= 1; ++z) {
+        for (int y = -1; y <= 1; ++y) {
+            for (int x = -1; x <= 1; ++x) {
+                vec3 off = vec3(x, y, z);
+                vec3 cell = mod(id + off, freq);
+                vec3 h = 0.18 + 0.64 * hash33(cell + seedOff);
+                vec3 diff = off + h - f;
+                minD2 = min(minD2, dot(diff, diff));
+            }
+        }
+    }
+    float dist = sqrt(minD2);
+    float normD = clamp(dist / 1.04, 0.0, 1.0);
+    // Smooth spherical dome top (1 - d^2)^0.62 with steep V-crevices where two spheres meet!
+    return pow(1.0 - normD * normD, 0.62);
+}
+
+// True Billow fold function: rounded convex crests + sharp dark creases along zero-crossings
+float trueBillow(float perlinVal) {
+    return pow(clamp(abs(perlinVal), 0.0, 1.0), 0.60);
+}
+
+vec3 potentialField(vec3 uv) {
+    return vec3(
+        perlinTile(uv * 3.0, 3.0) * 0.65 + perlinTile(uv * 6.0, 6.0) * 0.35,
+        perlinTile((uv + vec3(0.37, 0.19, 0.73)) * 3.0, 3.0) * 0.65 + perlinTile((uv + vec3(0.37, 0.19, 0.73)) * 6.0, 6.0) * 0.35,
+        perlinTile((uv + vec3(0.81, 0.61, 0.29)) * 3.0, 3.0) * 0.65 + perlinTile((uv + vec3(0.81, 0.61, 0.29)) * 6.0, 6.0) * 0.35
+    );
+}
+
+void main() {
+    ivec3 gid = ivec3(gl_GlobalInvocationID);
+    if (gid.x >= u_Size || gid.y >= u_Size || gid.z >= u_Size) return;
+
+    vec3 uv = (vec3(gid) + 0.5) / float(u_Size);
+
+    if (u_Mode == 0) {
+        // Primary 128^3 Pyrocumulus Cauliflower Atlas (Cleanly separated frequencies for exact Chain-Rule Normal control!):
+        // R: Pure Macro Convex Cauliflower Domes (freq 3 -> ~1.3m round cumulus heads with sharp V-crevices)
+        // G: True Billow FBM (freq 4 + 8 -> rounded convex folds with winding dark creases)
+        // B: Smooth Multi-Octave Perlin FBM (freq 3 + 6 + 12)
+        // A: Pure Medium Convex Cauliflower Florets (freq 6 -> ~0.65m sub-heads)
+        float p3  = perlinTile(uv * 3.0, 3.0);
+        float p4  = perlinTile(uv * 4.0, 4.0);
+        float p6  = perlinTile(uv * 6.0, 6.0);
+        float p8  = perlinTile(uv * 8.0, 8.0);
+        float p12 = perlinTile(uv * 12.0, 12.0);
+
+        float pFbm = clamp((p3 * 0.54 + p6 * 0.31 + p12 * 0.15) * 0.5 + 0.5, 0.0, 1.0);
+
+        // Gentle 3D Perlin warp (0.028) so domes are organic yet round and smooth-topped
+        vec3 warp1 = vec3(
+            p3,
+            perlinTile((uv + vec3(0.29, 0.63, 0.17)) * 3.0, 3.0),
+            perlinTile((uv + vec3(0.71, 0.13, 0.53)) * 3.0, 3.0)
+        ) * 0.028;
+
+        float d3 = cumulusDome(uv, 3.0, vec3(0.0), warp1);
+        float d6 = cumulusDome(uv, 6.0, vec3(13.7, 29.1, 7.3), warp1 * 0.55);
+
+        float b4 = trueBillow(p4);
+        float b8 = trueBillow(p8);
+        float billowFbm = clamp(b4 * 0.64 + b8 * 0.36, 0.0, 1.0);
+
+        imageStore(u_OutTex, gid, vec4(d3, billowFbm, pFbm, d6));
+    } else if (u_Mode == 1) {
+        // 64^3 Smooth Divergence-Free 3D Curl Velocity Field (centered at 0.0)
+        float eps = 1.0 / float(u_Size);
+        vec3 px1 = potentialField(uv + vec3(eps, 0.0, 0.0));
+        vec3 px0 = potentialField(uv - vec3(eps, 0.0, 0.0));
+        vec3 py1 = potentialField(uv + vec3(0.0, eps, 0.0));
+        vec3 py0 = potentialField(uv - vec3(0.0, eps, 0.0));
+        vec3 pz1 = potentialField(uv + vec3(0.0, 0.0, eps));
+        vec3 pz0 = potentialField(uv - vec3(0.0, 0.0, eps));
+
+        float inv2e = 0.5 / eps;
+        vec3 ddx = (px1 - px0) * inv2e;
+        vec3 ddy = (py1 - py0) * inv2e;
+        vec3 ddz = (pz1 - pz0) * inv2e;
+        vec3 curl = vec3(ddy.z - ddz.y, ddz.x - ddx.z, ddx.y - ddy.x) * 0.14;
+        imageStore(u_OutTex, gid, vec4(curl, 0.0));
+    } else {
+        // Secondary 128^3 Crinkly Cauliflower Floret & Cohesive Flame Tongue Atlas:
+        // R: Crinkly Billow-Perlin Floret FBM (freq 5 + 10 -> crisp soot wrinkles & sub-florets)
+        // G: Cohesive Turbulent Flame Pocket Field 1 (freq 3 + 6)
+        // B: Micro Crinkly Soot Fold FBM (freq 6 + 12)
+        // A: Curling Flame Reaction Sheet Field 2 (freq 4 + 8)
+        vec3 uv1 = uv + vec3(0.19, 0.47, 0.83);
+        float p5  = perlinTile(uv1 * 5.0, 5.0);
+        float p10 = perlinTile(uv1 * 10.0, 10.0);
+        float crinkleFloret = clamp(
+            (trueBillow(p5) * 0.62 + trueBillow(p10) * 0.38) * 0.65 +
+            ((p5 * 0.65 + p10 * 0.35) * 0.5 + 0.5) * 0.35,
+            0.0, 1.0
+        );
+
+        vec3 uv2 = uv + vec3(0.71, 0.23, 0.59);
+        float f3 = perlinTile(uv2 * 3.0, 3.0);
+        float f6 = perlinTile(uv2 * 6.0, 6.0);
+        float flamePocket = clamp((f3 * 0.60 + f6 * 0.40) * 0.5 + 0.5, 0.0, 1.0);
+
+        vec3 uv3 = uv + vec3(0.41, 0.83, 0.29);
+        float m6  = perlinTile(uv3 * 6.0, 6.0);
+        float m12 = perlinTile(uv3 * 12.0, 12.0);
+        float microSoot = clamp(
+            (trueBillow(m6) * 0.60 + trueBillow(m12) * 0.40) * 0.60 +
+            ((m6 * 0.62 + m12 * 0.38) * 0.5 + 0.5) * 0.40,
+            0.0, 1.0
+        );
+
+        float q4 = perlinTile((uv2 + 0.37) * 4.0, 4.0);
+        float q8 = perlinTile((uv2 + 0.37) * 8.0, 8.0);
+        float s4 = 1.0 - abs(q4);
+        float s8 = 1.0 - abs(q8);
+        float flameSheet = clamp(s4 * s4 * 0.62 + s8 * s8 * 0.38, 0.0, 1.0);
+
+        imageStore(u_OutTex, gid, vec4(crinkleFloret, flamePocket, microSoot, flameSheet));
+    }
+}

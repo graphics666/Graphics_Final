@@ -51,6 +51,8 @@ PFNGLDELETEFRAMEBUFFERSPROC glDeleteFramebuffers = nullptr;
 PFNGLFRAMEBUFFERTEXTURE2DPROC glFramebufferTexture2D = nullptr;
 PFNGLCHECKFRAMEBUFFERSTATUSPROC glCheckFramebufferStatus = nullptr;
 PFNGLDRAWBUFFERSPROC glDrawBuffers = nullptr;
+PFNGLTEXIMAGE2DMULTISAMPLEPROC glTexImage2DMultisample = nullptr;
+PFNGLBLITFRAMEBUFFERPROC glBlitFramebuffer = nullptr;
 
 PFNGLDISPATCHCOMPUTEPROC glDispatchCompute = nullptr;
 PFNGLBINDIMAGETEXTUREPROC glBindImageTexture = nullptr;
@@ -73,6 +75,7 @@ bool LoadOpenGLFunctions() {
     ok &= LoadProc(glTexImage3D, "glTexImage3D");
     ok &= LoadProc(glTexSubImage3D, "glTexSubImage3D");
     ok &= LoadProc(glTexStorage3D, "glTexStorage3D");
+    ok &= LoadProc(glClearTexImage, "glClearTexImage");
     ok &= LoadProc(glGenerateMipmap, "glGenerateMipmap");
 
     ok &= LoadProc(glCreateShader, "glCreateShader");
@@ -117,6 +120,8 @@ bool LoadOpenGLFunctions() {
     ok &= LoadProc(glFramebufferTexture2D, "glFramebufferTexture2D");
     ok &= LoadProc(glCheckFramebufferStatus, "glCheckFramebufferStatus");
     ok &= LoadProc(glDrawBuffers, "glDrawBuffers");
+    ok &= LoadProc(glTexImage2DMultisample, "glTexImage2DMultisample");
+    ok &= LoadProc(glBlitFramebuffer, "glBlitFramebuffer");
 
     ok &= LoadProc(glDispatchCompute, "glDispatchCompute");
     ok &= LoadProc(glBindImageTexture, "glBindImageTexture");
@@ -124,3 +129,4 @@ bool LoadOpenGLFunctions() {
     ok &= LoadProc(glBlendEquation, "glBlendEquation");
     return ok;
 }
+

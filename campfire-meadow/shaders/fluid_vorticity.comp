@@ -1,0 +1,57 @@
+#version 430 core
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+layout(binding = 0) uniform sampler3D u_VelocityIn;
+layout(rgba16f, binding = 0) uniform image3D u_Vorticity;
+layout(rgba16f, binding = 1) uniform image3D u_VelocityOut;
+
+uniform ivec3 u_GridSize;
+uniform int u_Pass; // 0 = compute curl, 1 = apply vorticity confinement
+uniform float u_VorticityStrength;
+uniform float u_Dt;
+
+vec3 sampleVel(ivec3 c) {
+    c = clamp(c, ivec3(0), u_GridSize - ivec3(1));
+    return texelFetch(u_VelocityIn, c, 0).xyz;
+}
+
+void main() {
+    ivec3 gid = ivec3(gl_GlobalInvocationID);
+    if (gid.x >= u_GridSize.x || gid.y >= u_GridSize.y || gid.z >= u_GridSize.z) return;
+
+    if (u_Pass == 0) {
+        vec3 vL = sampleVel(gid - ivec3(1, 0, 0));
+        vec3 vR = sampleVel(gid + ivec3(1, 0, 0));
+        vec3 vB = sampleVel(gid - ivec3(0, 1, 0));
+        vec3 vT = sampleVel(gid + ivec3(0, 1, 0));
+        vec3 vD = sampleVel(gid - ivec3(0, 0, 1));
+        vec3 vU = sampleVel(gid + ivec3(0, 0, 1));
+
+        vec3 omega = 0.5 * vec3(
+            (vT.z - vB.z) - (vU.y - vD.y),
+            (vU.x - vD.x) - (vR.z - vL.z),
+            (vR.y - vL.y) - (vT.x - vB.x)
+        );
+        imageStore(u_Vorticity, gid, vec4(omega, length(omega)));
+    } else {
+        ivec3 mx = u_GridSize - ivec3(1);
+        float wL = imageLoad(u_Vorticity, clamp(gid - ivec3(1, 0, 0), ivec3(0), mx)).w;
+        float wR = imageLoad(u_Vorticity, clamp(gid + ivec3(1, 0, 0), ivec3(0), mx)).w;
+        float wB = imageLoad(u_Vorticity, clamp(gid - ivec3(0, 1, 0), ivec3(0), mx)).w;
+        float wT = imageLoad(u_Vorticity, clamp(gid + ivec3(0, 1, 0), ivec3(0), mx)).w;
+        float wD = imageLoad(u_Vorticity, clamp(gid - ivec3(0, 0, 1), ivec3(0), mx)).w;
+        float wU = imageLoad(u_Vorticity, clamp(gid + ivec3(0, 0, 1), ivec3(0), mx)).w;
+
+        vec3 grad = 0.5 * vec3(wR - wL, wT - wB, wU - wD);
+        float gLen = length(grad);
+        vec3 vel = texelFetch(u_VelocityIn, gid, 0).xyz;
+
+        if (gLen > 1e-5) {
+            vec3 N = grad / gLen;
+            vec3 omega = imageLoad(u_Vorticity, gid).xyz;
+            vec3 fConf = cross(N, omega) * u_VorticityStrength;
+            vel += fConf * u_Dt;
+        }
+        imageStore(u_VelocityOut, gid, vec4(vel, 0.0));
+    }
+}

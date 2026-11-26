@@ -1,0 +1,88 @@
+#version 430 core
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+layout(binding = 0) uniform sampler3D u_Velocity;
+layout(binding = 1) uniform sampler3D u_FieldIn;
+layout(rgba16f, binding = 0) writeonly uniform image3D u_FieldOut;
+
+uniform ivec3 u_GridSize;
+uniform float u_Dt;
+uniform float u_Dissipation;
+uniform int u_IsScalarField;
+uniform float u_CoolingRate;
+// 速度以"参考网格(96x112x96)格子/秒"为单位：换分辨率时世界空间里的运动速度不变
+uniform vec3 u_InvRefGrid;
+
+vec4 sampleBack(vec3 uvw, vec3 invGrid, float dtSign) {
+    vec3 v0 = texture(u_Velocity, uvw).xyz;
+    vec3 mid = uvw - 0.5 * dtSign * u_Dt * v0 * invGrid;
+    vec3 vm = texture(u_Velocity, mid).xyz;
+    vec3 src = uvw - dtSign * u_Dt * vm * invGrid;
+    if (any(lessThan(src, vec3(0.0))) || any(greaterThan(src, vec3(1.0)))) {
+        return vec4(0.0);
+    }
+    return texture(u_FieldIn, src);
+}
+
+void main() {
+    ivec3 gid = ivec3(gl_GlobalInvocationID);
+    if (gid.x >= u_GridSize.x || gid.y >= u_GridSize.y || gid.z >= u_GridSize.z) return;
+
+    vec3 invGrid = 1.0 / vec3(u_GridSize);
+    vec3 uvw = (vec3(gid) + 0.5) * invGrid;
+
+    // 2nd-Order MacCormack (BFECC-style) Advection with local min/max clamping for crisp vortices!
+    vec3 v0 = texture(u_Velocity, uvw).xyz;
+    vec3 backPos = uvw - u_Dt * v0 * u_InvRefGrid;
+
+    if (any(lessThan(backPos, vec3(0.0))) || any(greaterThan(backPos, vec3(1.0)))) {
+        imageStore(u_FieldOut, gid, vec4(0.0));
+        return;
+    }
+
+    vec4 phiHatN1 = texture(u_FieldIn, backPos);
+    // Forward step from backPos to estimate error
+    vec3 vBack = texture(u_Velocity, backPos).xyz;
+    vec3 fwdPos = backPos + u_Dt * vBack * u_InvRefGrid;
+    vec4 phiHatN = texture(u_FieldIn, clamp(fwdPos, vec3(0.0), vec3(1.0)));
+    vec4 phiCurr = texelFetch(u_FieldIn, gid, 0);
+
+    vec4 val = phiHatN1 + 0.5 * (phiCurr - phiHatN);
+
+    // Clamp to 8-neighbor bounding box around backPos to prevent oscillations
+    vec3 cellF = backPos * vec3(u_GridSize) - 0.5;
+    ivec3 c0 = clamp(ivec3(floor(cellF)), ivec3(0), u_GridSize - ivec3(2));
+    vec4 n000 = texelFetch(u_FieldIn, c0 + ivec3(0,0,0), 0);
+    vec4 n100 = texelFetch(u_FieldIn, c0 + ivec3(1,0,0), 0);
+    vec4 n010 = texelFetch(u_FieldIn, c0 + ivec3(0,1,0), 0);
+    vec4 n110 = texelFetch(u_FieldIn, c0 + ivec3(1,1,0), 0);
+    vec4 n001 = texelFetch(u_FieldIn, c0 + ivec3(0,0,1), 0);
+    vec4 n101 = texelFetch(u_FieldIn, c0 + ivec3(1,0,1), 0);
+    vec4 n011 = texelFetch(u_FieldIn, c0 + ivec3(0,1,1), 0);
+    vec4 n111 = texelFetch(u_FieldIn, c0 + ivec3(1,1,1), 0);
+
+    vec4 minV = min(min(min(n000, n100), min(n010, n110)), min(min(n001, n101), min(n011, n111)));
+    vec4 maxV = max(max(max(n000, n100), max(n010, n110)), max(max(n001, n101), max(n011, n111)));
+    val = clamp(val, minV, maxV);
+
+    if (u_IsScalarField == 1) {
+        float smoke = val.r * pow(u_Dissipation, u_Dt * 60.0);
+        float temp = val.g;
+        float cool = u_CoolingRate * u_Dt * (0.34 * temp + 0.55 * temp * temp);
+        temp = max(0.0, temp - cool);
+        float fuel = val.b * pow(0.955, u_Dt * 60.0);
+        float age = val.a + u_Dt;
+
+        vec3 edgeDist = min(uvw, 1.0 - uvw);
+        float sideFade = smoothstep(0.0, 0.06, min(edgeDist.x, edgeDist.z));
+        float topFade  = smoothstep(0.0, 0.10, 1.0 - uvw.y);
+        smoke *= sideFade * topFade;
+        temp  *= sideFade * topFade;
+
+        imageStore(u_FieldOut, gid, vec4(smoke, temp, fuel, age));
+    } else {
+        vec3 v = val.xyz * pow(u_Dissipation, u_Dt * 60.0);
+        if (gid.y == 0) v.y = max(0.0, v.y);
+        imageStore(u_FieldOut, gid, vec4(v, 0.0));
+    }
+}

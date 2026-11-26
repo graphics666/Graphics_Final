@@ -1,21 +1,60 @@
 #version 430 core
+struct Ember {
+    vec4 posLife;
+    vec4 velMaxLife;
+    vec4 props;
+};
+
+layout(std430, binding = 0) readonly buffer EmberBuffer {
+    Ember embers[];
+};
+
 uniform vec3 eye,rightAxis,upAxis,frontAxis;
 uniform vec2 resolution,projection,clipRange;
-uniform float clockTime;
-out float life,brightness;
-float rand(float k){return fract(sin(k*73.763+1.76)*43758.54);}
-void main(){
-    float id=float(gl_VertexID),dur=mix(.8,3.8,rand(id+.2));
-    float cycle=clockTime/dur+rand(id+8.),age=fract(cycle),seed=id+19.*floor(cycle);
-    float a=6.283*rand(seed+.65),r=.55*sqrt(rand(seed+10.));
-    vec3 p=vec3(r*cos(a),.34,r*sin(a));
-    p.y+=age*dur*(1.08+.54*rand(seed+2.));
-    p.x+=.075*p.y*p.y+.13*p.y*sin(age*7.+a)+.20*age*cos(a);
-    p.z+=.20*p.y*sin(age*5.+a);
-    vec3 d=p-eye;float z=dot(d,frontAxis);
-    gl_Position=vec4(dot(d,rightAxis)*projection.x,dot(d,upAxis)*projection.y,
-        ((clipRange.y+clipRange.x)*z-2.*clipRange.y*clipRange.x)/(clipRange.y-clipRange.x),z);
-    gl_PointSize=clamp(resolution.y*.012*(.45+rand(id+7.))/max(.6,z),1.,6.);
-    brightness=.4+1.7*rand(seed+3.);
-    life=smoothstep(0.,.1,age)*(1.-smoothstep(.60,1.,age));
+
+out vec2 v_QuadUV;
+out float v_LifeRatio;
+out float v_Heat;
+
+const vec2 kQuad[6] = vec2[6](
+    vec2(-1.0, -1.0), vec2(1.0, -1.0), vec2(1.0,  1.0),
+    vec2(-1.0, -1.0), vec2(1.0,  1.0), vec2(-1.0, 1.0)
+);
+
+void main() {
+    Ember e = embers[gl_InstanceID];
+    vec2 corner = kQuad[gl_VertexID];
+
+    vec3 pos = e.posLife.xyz;
+    vec3 vel = e.velMaxLife.xyz;
+    float lifeRatio = clamp(e.posLife.w / max(e.velMaxLife.w, .01), 0.0, 1.0);
+
+    // Hide inactive/offscreen embers cleanly
+    if (e.props.w < .5 || e.posLife.w <= 0.0) {
+        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+        return;
+    }
+
+    float size = e.props.x * (.48 + .52 * lifeRatio);
+    vec3 toCam = normalize(eye - pos);
+    float spd = length(vel);
+    vec3 stretchDir = (spd > .08) ? (vel / spd) : upAxis;
+    vec3 axisY = stretchDir - toCam * dot(stretchDir, toCam);
+    if (length(axisY) < .01) axisY = upAxis;
+    else axisY = normalize(axisY);
+    vec3 axisX = normalize(cross(axisY, toCam));
+
+    // Delicate photographic spark streak (crisp ember pinpoint + subtle motion blur)
+    float streakLen = clamp(size * 1.15 + spd * .0065, size * 1.05, .042);
+    vec3 worldPos = pos + axisX * (corner.x * size * .88) + axisY * (corner.y * streakLen);
+
+    v_QuadUV = corner;
+    v_LifeRatio = lifeRatio;
+    v_Heat = e.props.y;
+
+    vec3 d = worldPos - eye;
+    float z = dot(d, frontAxis);
+    float near = clipRange.x, far = clipRange.y;
+    gl_Position = vec4(dot(d, rightAxis) * projection.x, dot(d, upAxis) * projection.y,
+                       ((far + near) * z - 2.0 * far * near) / (far - near), z);
 }

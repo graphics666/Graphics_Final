@@ -1,0 +1,103 @@
+#version 430 core
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+layout(rgba16f, binding = 0) uniform image3D u_Velocity;
+layout(rgba16f, binding = 1) uniform image3D u_Fields; // R: smoke, G: temp, B: fuel, A: age
+layout(binding = 2) uniform sampler3D u_Noise3D;
+layout(binding = 3) uniform sampler3D u_Curl3D;
+
+uniform ivec3 u_GridSize;
+uniform float u_Dt;
+uniform float u_Time;
+uniform float u_Buoyancy;
+uniform float u_SmokeWeight;
+uniform float u_FireIntensity;
+uniform float u_SmokeProduction;
+uniform vec3 u_Wind;
+uniform float u_Turbulence;
+
+void main() {
+    ivec3 gid = ivec3(gl_GlobalInvocationID);
+    if (gid.x >= u_GridSize.x || gid.y >= u_GridSize.y || gid.z >= u_GridSize.z) return;
+
+    vec3 uvw = (vec3(gid) + 0.5) / vec3(u_GridSize);
+    vec2 xz = uvw.xz * 2.0 - 1.0; // [-1, 1] maps to [-2.2m, +2.2m]
+    float y = uvw.y;              // [0, 1] maps to [0m, 6.4m]
+
+    vec4 vel = imageLoad(u_Velocity, gid);
+    vec4 fld = imageLoad(u_Fields, gid);
+
+    float smoke = fld.r;
+    float temp  = fld.g;
+    float fuel  = fld.b;
+    float age   = fld.a;
+
+    vec3 nCoord1 = vec3(uvw.x * 2.4, uvw.y * 2.2 - u_Time * 0.62, uvw.z * 2.4);
+    vec4 n1 = texture(u_Noise3D, nCoord1);
+    vec3 nCoord2 = vec3(uvw.x * 5.0 + u_Time * 0.25, uvw.y * 4.4 - u_Time * 1.45, uvw.z * 5.0 - u_Time * 0.22);
+    vec4 n2 = texture(u_Noise3D, nCoord2);
+
+    vec2 warp = (n1.rg - 0.5) * 0.16;
+
+    // Centered circular outdoor campfire hearth (world radius ~0.76m => norm radius ~0.35)
+    float emitMask = 0.0;
+    if (y > 0.015 && y < 0.28) {
+        vec2 p0 = xz + warp * 0.70;
+        float coneR = mix(0.34, 0.09, smoothstep(0.015, 0.26, y));
+        float r0 = length(p0);
+        if (r0 < coneR) {
+            float tongues = smoothstep(0.32, 0.68, n2.r * 0.58 + n2.g * 0.42 + (n1.b - 0.5) * 0.35);
+            float m0 = smoothstep(coneR, 0.04, r0) * smoothstep(0.28, 0.03, y) * smoothstep(0.015, 0.05, y);
+            emitMask = max(emitMask, m0 * (0.42 + 0.92 * tongues));
+        }
+    }
+
+    if (emitMask > 0.001) {
+        float addFuel = emitMask * 2.5 * u_FireIntensity * u_Dt * 6.0;
+        float addTemp = emitMask * 3.0 * u_FireIntensity * u_Dt * 6.0;
+        fuel = min(2.4, fuel + addFuel);
+        temp = min(3.2, temp + addTemp);
+        vel.y += emitMask * (24.0 + 18.0 * n2.r) * u_FireIntensity * u_Dt;
+        vel.xz += (n2.rg - 0.5) * 11.0 * emitMask * u_Dt;
+        age = mix(age, 0.0, clamp(emitMask, 0.0, 1.0));
+    }
+
+    // Combustion & clean, wispy woodsmoke condensation above the flames
+    float burnRate = min(fuel, fuel * 4.2 * u_Dt);
+    fuel -= burnRate;
+    temp = min(3.3, temp + burnRate * 1.30 * u_FireIntensity);
+
+    // Woodsmoke forms gently as hot flame gas cools above the logs (NOT thick oil smog!)
+    float sootZone = smoothstep(0.16, 0.34, y + (n1.r - 0.5) * 0.10);
+    smoke = min(2.2, smoke + burnRate * 0.62 * sootZone * u_SmokeProduction);
+    if (temp > 0.08 && temp < 1.35) {
+        float cond = smoothstep(0.08, 0.48, temp) * smoothstep(1.35, 0.35, temp) * sootZone;
+        smoke = min(2.2, smoke + cond * 1.15 * u_SmokeProduction * u_Dt);
+    }
+
+    // Gradual clean air dilution high in the plume so smoke wisps dissolve gracefully
+    float upperDilute = mix(1.0, 0.972, smoothstep(0.42, 0.96, y));
+    smoke *= upperDilute;
+    age += u_Dt;
+
+    // Thermal buoyancy
+    float buoyForce = u_Buoyancy * (temp * 1.15 + smoke * 0.24) - u_SmokeWeight * max(0.0, smoke - temp * 0.4);
+    vel.y += buoyForce * u_Dt;
+
+    // Gentle alpine night breeze pushing upper smoke wisps softly aside
+    float windHeight = smoothstep(0.14, 0.72, y);
+    vel.xyz += u_Wind * windHeight * u_Dt * 12.0;
+
+    // Multi-scale divergence-free 3D curl turbulence for delicate curling woodsmoke vortices
+    vec3 curlUV1 = uvw * 1.85 - vec3(0.0, u_Time * 0.28, 0.0) - u_Wind * u_Time * 0.05;
+    vec3 curlUV2 = uvw * 3.90 - vec3(0.0, u_Time * 0.56, 0.0);
+    vec3 curlVel = texture(u_Curl3D, curlUV1).xyz * 1.15 + texture(u_Curl3D, curlUV2).xyz * 0.65;
+    float activeMask = clamp(smoke * 1.3 + temp * 1.4, 0.0, 1.3);
+    vel.xyz += curlVel * u_Turbulence * 24.0 * activeMask * u_Dt;
+
+    float speed = length(vel.xyz);
+    if (speed > 48.0) vel.xyz *= (48.0 / speed);
+
+    imageStore(u_Velocity, gid, vel);
+    imageStore(u_Fields, gid, vec4(smoke, temp, fuel, age));
+}
