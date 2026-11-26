@@ -1,0 +1,86 @@
+#version 430 core
+layout(local_size_x=4,local_size_y=4,local_size_z=4) in;
+layout(r16f,binding=0) writeonly uniform image3D volume;
+layout(binding=0) uniform sampler3D noiseAtlas;
+uniform vec3 boxMin,boxSize;
+uniform float weatherTime;
+uniform int sliceOffset;
+
+float noiseValue(vec3 p) { return textureLod(noiseAtlas,p,0.).g-.5; }
+
+// A convective column has a common condensation base and a rising, leaning head.
+float column(vec3 p, vec2 center, vec2 radius, float base, float height, vec2 lean) {
+    float h=(p.y-base)/height;
+    vec2 section=(p.xz-center-lean*clamp(h,0.,1.))/radius;
+    float radial=dot(section,section);
+    float crown=1.-radial-pow(max(h-.24,0.)/.76,2.);
+    return min(crown*min(radius.x,height)*.62,(p.y-base)*1.35);
+}
+
+float cumulus(vec3 p) {
+    float s=column(p,vec2(-16.,15.),vec2(11.,8.),-1.6,6.,vec2(1.,0.));
+    s=max(s,column(p,vec2(-14.5,17.),vec2(5.3,4.5),-1.45,7.5,vec2(-.7,1.)));
+    s=max(s,column(p,vec2(-8.,20.),vec2(4.8,5.),-1.3,4.7,vec2(1.,.3)));
+    s=max(s,column(p,vec2(14.,23.),vec2(10.,6.5),.0,5.1,vec2(1.8,0.)));
+    s=max(s,column(p,vec2(17.4,24.),vec2(4.8,4.4),.15,9.0,vec2(-1.2,.7)));
+    s=max(s,column(p,vec2(9.,25.),vec2(4.6,4.8),.25,6.8,vec2(.7,.2)));
+    s=max(s,column(p,vec2(-3.,41.),vec2(12.,5.),-2.3,4.3,vec2(1.,0.)));
+    s=max(s,column(p,vec2(3.,40.),vec2(4.,4.),-2.1,5.4,vec2(.5,0.)));
+    return s;
+}
+
+void main() {
+    ivec3 voxel=ivec3(gl_GlobalInvocationID)+ivec3(0,0,sliceOffset);
+    vec3 uv=(vec3(voxel)+.5)/vec3(imageSize(volume));
+    vec3 world=boxMin+boxSize*uv;
+    // The cloud forms over fixed updraft regions. Vapour flows through those regions.
+    float t=weatherTime;
+    vec3 p=world;
+    vec3 flow=p-vec3(.065,.008,.025)*t;
+    vec3 large=vec3(noiseValue(flow*.018+.18),noiseValue(flow*.022+.39),noiseValue(flow*.021+.64));
+    vec3 medium=vec3(noiseValue(flow*.062+.27),noiseValue(flow*.058+.71),noiseValue(flow*.069+.19));
+    vec3 folded=p+large*vec3(3.7,1.35,3.3)+medium*vec3(1.20,.56,1.25);
+    vec3 eddy=folded-vec3(.046,.024,.019)*t;
+    eddy+=vec3(noiseValue(eddy*.125),noiseValue(eddy*.122+.61),noiseValue(eddy*.113+.42))*.42;
+    vec2 macro=textureLod(noiseAtlas,eddy*.042+.32,0.).rg;
+    float billows=(.53-macro.r)*4.5+(macro.g-.5)*2.4
+                 +(.51-textureLod(noiseAtlas,eddy*.098+.71,0.).r)*2.4;
+    float fine=noiseValue(eddy*.152+.23)*1.6+noiseValue(eddy*.34+.61)*.75
+               +(.50-textureLod(noiseAtlas,eddy*.22+.49,0.).r)*1.15
+               +(.51-textureLod(noiseAtlas,eddy*.49+.31,0.).r)*.47;
+    float body=cumulus(folded)+billows+fine;
+    // Intermittent vapour pockets interrupt even the denser parts of a column.
+    float envelope=smoothstep(-.60,1.8,body);
+    float vapour=.51+.92*noiseValue(eddy*.081+.71)+.65*noiseValue(eddy*.180+.31)
+                    +.29*noiseValue(eddy*.41+.63);
+    float mass=max(0.,envelope*(.36+vapour)-.24)*1.8;
+
+    // A higher wind-sheared deck has flatter bases and much longer filaments.
+    vec3 sheet=world;
+    sheet.y-=.17*world.x-.080*(world.z-24.);
+    vec2 band=(sheet.xz-vec2(19.,23.))/vec2(18.,10.);
+    float coverage=1.-dot(band,band);
+    vec3 streak=vec3(flow.x*.020,flow.y*.063,(flow.z+.32*flow.x)*.043);
+    float breaks=noiseValue(streak+.38)*3.4+noiseValue(streak*2.17+.16)*1.9;
+    float layer=min((coverage+breaks*.78)*3.0,1.2+breaks*1.05-abs(sheet.y-17.15));
+    float veil=max(0.,smoothstep(-.55,1.,layer+billows*.50+fine*.81)*(.44+vapour)-.26);
+
+    // Broken mid-level clouds can cast distinct shadows through the clear gap.
+    vec3 tuft=folded-vec3(4.6,8.1,16.);
+    tuft.y-=.15*tuft.x;
+    vec3 shape=tuft/vec3(3.8,1.05,2.6);
+    float torn=1.-dot(shape,shape);
+    float scud=smoothstep(-.40,.96,torn+billows*.62+fine*.70)*clamp(.62+vapour*.44,0.,1.);
+    vec3 filaments=flow*vec3(.022,.072,.097);
+    filaments.z+=.27*large.y;
+    float threads=noiseValue(filaments+.54)+.47*noiseValue(filaments*2.06+.32)
+                  +.22*noiseValue(filaments*4.35+.66);
+    vec2 highPatch=(world.xz-vec2(-5.,17.))/vec2(12.,5.4);
+    float height=world.y-(17.1-.14*world.x+.48*large.x);
+    float wisps=smoothstep(.035,.39,threads-.23*dot(highPatch,highPatch))
+               *exp(-height*height*3.)*.15;
+    vec3 edge=min(uv,1.-uv)*boxSize;
+    float fade=smoothstep(0.,1.1,min(edge.x,min(edge.y,edge.z)));
+    imageStore(volume,voxel,vec4((max(max(mass,veil),scud*.66)+wisps)*fade));
+}
+

@@ -1,0 +1,28 @@
+#version 430 core
+layout(local_size_x=4,local_size_y=4,local_size_z=4) in;
+layout(rg16f,binding=0) writeonly uniform image3D noiseAtlas;
+
+vec3 hash(vec3 p) {
+    p = fract(p * vec3(.1031,.1030,.0973));
+    p += dot(p, p.yxz+33.33);
+    return fract((p.xxy+p.yxx)*p.zyx);
+}
+
+void main() {
+    ivec3 voxel = ivec3(gl_GlobalInvocationID);
+    vec3 p = (vec3(voxel)+.5) * (8.0/vec3(imageSize(noiseAtlas)));
+    vec3 cell = floor(p), f = fract(p);
+    float nearest = 3.0, value = 0.0;
+    vec3 blend = f*f*(3.0-2.0*f);
+    for(int z=-1;z<=1;z++) for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++) {
+        vec3 offset = vec3(x,y,z);
+        vec3 random = hash(mod(cell+offset,8.0)+3.4);
+        vec3 delta = offset + .08 + .84*random - f;
+        nearest = min(nearest,dot(delta,delta));
+        if(min(x,min(y,z))>=0) {
+            vec3 weight = mix(1.0-blend,blend,offset);
+            value += weight.x*weight.y*weight.z*random.z;
+        }
+    }
+    imageStore(noiseAtlas,voxel,vec4(sqrt(nearest),value,0,0));
+}
