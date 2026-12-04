@@ -1,16 +1,62 @@
 #include "landscape.h"
+#include <fstream>
+#include <stdexcept>
+#include <cstdint>
 #include <array>
 #include <random>
-#include <cstdint>
 #include <algorithm>
 #include <cmath>
 
+const std::array<HearthLog, 3> hearthCrossLogs{{
+    {{-.84f, .18f, -.44f}, {.68f, .27f, -.18f}, .12f, .145f, .02f, 32, 12},
+    {{-.52f, .19f, .64f}, {.72f, .24f, -.38f}, .11f, .135f, -.02f, 32, 12},
+    {{.35f, .16f, -.72f}, {-.48f, .38f, .52f}, .095f, .115f, .015f, 28, 10},
+}};
+
+const std::array<RainBasin, 3> rainBasins{{
+    {-1.27f, -2.46f, .93f, .60f, -.39f},
+    { 2.05f, -1.32f, .76f, .52f,  .60f},
+    { 1.63f,  2.39f, .86f, .45f,  .32f},
+}};
+
 namespace {
+std::vector<float> mountainHeights;
+unsigned mountainWidth = 0, mountainDepth = 0;
+constexpr float mountainElevationRange = 96.f;
+
+float measuredMountainHeight(float x, float z) {
+    float u = std::clamp((x + mountainHalfSpan) / (2.f * mountainHalfSpan), 0.f, 1.f) *
+              float(mountainWidth - 1);
+    float v = std::clamp((z + mountainHalfSpan) / (2.f * mountainHalfSpan), 0.f, 1.f) *
+              float(mountainDepth - 1);
+    unsigned i = std::min(unsigned(u), mountainWidth - 2);
+    unsigned j = std::min(unsigned(v), mountainDepth - 2);
+    size_t index = size_t(j) * mountainWidth + i;
+    float a = u - float(i);
+    float b = v - float(j);
+    float near = mountainHeights[index] * (1.f - a) + mountainHeights[index + 1] * a;
+    index += mountainWidth;
+    float far = mountainHeights[index] * (1.f - a) + mountainHeights[index + 1] * a;
+    return near * (1.f - b) + far * b;
+}
+
 constexpr float pi = 3.14159265f;
 
 float smooth(float a, float b, float x) {
     float t = std::clamp((x - a) / (b - a), 0.f, 1.f);
     return t * t * (3.f - 2.f * t);
+}
+
+float mountainBlend(float x, float z) {
+    if (mountainHeights.empty()) return 0.f;
+    float front = z + .23f * std::min(fabsf(x), 100.f);
+    return smooth(52.f, 101.f, front) * smooth(39.f, 55.f, z);
+}
+
+float basinDistance(const RainBasin& basin, float x, float z) {
+    float dx = x - basin.x, dz = z - basin.z;
+    float c = cosf(basin.angle), s = sinf(basin.angle);
+    return hypotf((c * dx + s * dz) / basin.width, (c * dz - s * dx) / basin.depth);
 }
 
 float cell(int x, int z) {
@@ -73,11 +119,90 @@ enum Material {
     Coal = 7,
     GrassSeed = 8,
     // 9 is Stone Fire Pit photogrammetry mesh (loaded in main.cpp)
-    AshBed = 10
+    AshBed = 10,
+    SplitWood = 11,
+    MossRock = 12,
+    FirBark = 13,
+    FirNeedles = 14,
+    ForbLeaf = 15,
+    Petal = 16,
+    FlowerDisk = 17,
+    DistantConifer = 18,
+    MatureFirBark = 19
 };
+
+struct RockVertex {
+    Vec3 position, normal;
+    float u, v;
+};
+
+std::vector<std::vector<RockVertex>> loadScannedRocks(const std::filesystem::path& path) {
+    if (path.empty()) return {};
+    std::ifstream file(path, std::ios::binary);
+    std::uint32_t count = 0;
+    if (!file.read(reinterpret_cast<char*>(&count), sizeof(count)) || !count || count > 16)
+        throw std::runtime_error("Invalid scanned rocks");
+    std::vector<std::vector<RockVertex>> rocks(count);
+    static_assert(sizeof(RockVertex) == 8 * sizeof(float));
+    for (auto& rock : rocks) {
+        std::uint32_t vertices = 0;
+        file.read(reinterpret_cast<char*>(&vertices), sizeof(vertices));
+        if (!file || !vertices || vertices % 3 || vertices > 500000)
+            throw std::runtime_error("Invalid scanned rock vertex count");
+        rock.resize(vertices);
+        if (!file.read(reinterpret_cast<char*>(rock.data()), std::streamsize(rock.size() * sizeof(RockVertex))))
+            throw std::runtime_error("Incomplete scanned rock");
+    }
+    return rocks;
+}
+
+struct FirPart {
+    int material = FirBark;
+    std::vector<RockVertex> vertices;
+    std::vector<std::uint32_t> indices;
+};
+using FirModel = std::vector<FirPart>;
+
+std::vector<FirModel> loadFirs(const std::filesystem::path& path) {
+    if (path.empty()) return {};
+    std::ifstream file(path, std::ios::binary);
+    std::array<char, 4> magic{};
+    std::uint32_t count = 0;
+    file.read(magic.data(), magic.size());
+    file.read(reinterpret_cast<char*>(&count), sizeof(count));
+    bool mature = magic == std::array<char, 4>{'F', 'I', 'R', '2'};
+    if (!file || (!mature && magic != std::array<char, 4>{'F', 'I', 'R', '1'}) || count != (mature ? 3u : 2u))
+        throw std::runtime_error("Invalid fir model header");
+    std::vector<FirModel> models(count);
+    for (auto& fir : models) {
+        std::uint32_t sections = 2;
+        if (mature) file.read(reinterpret_cast<char*>(&sections), sizeof(sections));
+        if (!file || sections == 0 || sections > 6) throw std::runtime_error("Invalid fir material groups");
+        fir.resize(sections);
+        for (std::uint32_t m = 0; m < sections; ++m) {
+            auto& part = fir[m];
+            std::uint32_t material = m;
+            if (mature) file.read(reinterpret_cast<char*>(&material), sizeof(material));
+            if (!file || material >= 6) throw std::runtime_error("Invalid fir material");
+            part.material = (mature ? MatureFirBark : FirBark) + int(material);
+            std::uint32_t sizes[2]{};
+            file.read(reinterpret_cast<char*>(sizes), sizeof(sizes));
+            if (!file || !sizes[0] || !sizes[1] || sizes[1] % 3 || sizes[0] > 500000 || sizes[1] > 750000)
+                throw std::runtime_error("Invalid fir mesh size");
+            part.vertices.resize(sizes[0]);
+            part.indices.resize(sizes[1]);
+            file.read(reinterpret_cast<char*>(part.vertices.data()), std::streamsize(sizes[0]) * sizeof(RockVertex));
+            file.read(reinterpret_cast<char*>(part.indices.data()), std::streamsize(sizes[1]) * sizeof(std::uint32_t));
+            if (!file || *std::max_element(part.indices.begin(), part.indices.end()) >= sizes[0])
+                throw std::runtime_error("Invalid fir mesh indices");
+        }
+    }
+    return models;
+}
 
 struct Builder {
     std::vector<Vertex> v;
+    std::vector<TreeWindRange> trees;
     std::mt19937 rng{9461};
 
     float random(float a = 0.f, float b = 1.f) {
@@ -97,7 +222,7 @@ struct Builder {
     void terrain() {
         std::vector<float> axis{0.f};
         for (float x = 0.f; x < 245.f;) {
-            if (x < 9.f)       x += .28f;
+            if (x < 9.f)       x += .16f;
             else if (x < 24.f) x += .58f;
             else if (x < 72.f) x += 1.05f;
             else if (x < 155.f) x += 1.45f;
@@ -107,19 +232,51 @@ struct Builder {
         auto positive = axis;
         for (size_t i = 1; i < positive.size(); ++i) axis.push_back(-positive[i]);
         std::sort(axis.begin(), axis.end());
-        size_t n = axis.size();
-        std::vector<Vertex> grid;
-        grid.reserve(n * n);
-        for (float z : axis) {
-            for (float x : axis) {
-                grid.push_back(vert({x, groundHeight(x, z), z}, surfaceNormal(x, z), Earth, 1.f, x, z));
-            }
+        constexpr float detailSpacing = .77f;
+        std::vector<float> mountainColumns{axis.front()};
+        std::vector<size_t> coarseColumns{0};
+        for (size_t i = 1; i < axis.size(); ++i) {
+            float width = axis[i] - axis[i - 1];
+            int segments = int(ceilf(width / detailSpacing));
+            for (int j = 1; j < segments; ++j)
+                mountainColumns.push_back(axis[i - 1] + width * float(j) / segments);
+            mountainColumns.push_back(axis[i]);
+            coarseColumns.push_back(mountainColumns.size() - 1);
         }
-        for (size_t i = 0; i + 1 < n; ++i) {
-            for (size_t j = 0; j + 1 < n; ++j) {
-                size_t a = i * n + j;
-                tri(grid[a], grid[a + n], grid[a + 1]);
-                tri(grid[a + 1], grid[a + n], grid[a + n + 1]);
+
+        auto row = [&](std::vector<Vertex>& vertices, float z, const std::vector<float>& columns) {
+            vertices.clear();
+            for (float x : columns)
+                vertices.push_back(vert({x, groundHeight(x, z), z}, surfaceNormal(x, z), Earth,
+                                        mountainBlend(x, z), x, z));
+        };
+        std::vector<Vertex> near, far;
+        near.reserve(mountainColumns.size());
+        far.reserve(mountainColumns.size());
+        row(near, axis.front(), axis);
+        bool previousIsFine = false;
+        for (size_t i = 1; i < axis.size(); ++i) {
+            bool fine = mountainWidth > 512 && axis[i] >= 76.f;
+            float depth = axis[i] - axis[i - 1];
+            int steps = previousIsFine ? int(ceilf(depth / detailSpacing)) : 1;
+            for (int j = 1; j <= steps; ++j) {
+                float z = j == steps ? axis[i] : axis[i - 1] + depth * float(j) / steps;
+                row(far, z, fine ? mountainColumns : axis);
+                if (fine && !previousIsFine) {
+                    // Join the two resolutions fan by fan. The shared boundary has no T-junctions.
+                    for (size_t k = 0; k + 1 < near.size(); ++k) {
+                        for (size_t m = coarseColumns[k]; m < coarseColumns[k + 1]; ++m)
+                            tri(near[k], far[m], far[m + 1]);
+                        tri(near[k], far[coarseColumns[k + 1]], near[k + 1]);
+                    }
+                } else {
+                    for (size_t k = 0; k + 1 < near.size(); ++k) {
+                        tri(near[k], far[k], near[k + 1]);
+                        tri(near[k + 1], far[k], far[k + 1]);
+                    }
+                }
+                near.swap(far);
+                previousIsFine = fine;
             }
         }
     }
@@ -132,23 +289,33 @@ struct Builder {
         float offset = random(), length = Length(b - a);
         float knotPhase = random(0.f, 6.28f);
 
-        auto ringPoint = [&](int seg, int i, float& outU, float& outV, Vec3& outNorm) -> Vec3 {
-            float t = float(seg) / float(segs);
-            float u = float(i) / float(sides);
+        auto surface = [&](float t, float u) -> Vec3 {
             float ang = u * 2.f * pi;
             float rBase = radius + (endRadius - radius) * t;
-            // Subtle organic bark ridges & knots for hero firewood
             float barkDisp = 1.f;
             if (mat == Firewood) {
                 barkDisp += .075f * sinf(ang * 5.f + t * 4.5f + knotPhase)
-                          + .045f * cosf(ang * 9.f - t * 8.f + offset * 12.f);
+                          + .045f * cosf(ang * 9.f - t * 8.f + offset * 12.f)
+                          + .018f * sinf(ang * 19.f + t * 3.1f);
             }
-            Vec3 radial = side * cosf(ang) + up * sinf(ang);
+            // Clip one side to a chord: a real split face, with a separate wood material.
+            float radialX = mat == Firewood ? std::max(-.38f, cosf(ang)) : cosf(ang);
+            if (mat == Firewood) barkDisp = 1.f + (barkDisp - 1.f) * smooth(-.38f, -.05f, cosf(ang));
+            Vec3 radial = (side * radialX + up * sinf(ang)) * barkDisp;
             Vec3 center = a + (b - a) * t + up * (sinf(t * pi) * bend);
+            return center + radial * rBase;
+        };
+
+        auto ringPoint = [&](int seg, int i, float& outU, float& outV, Vec3& outNorm) -> Vec3 {
+            float t = float(seg) / float(segs);
+            float u = float(i) / float(sides);
+            // Surface derivatives include taper, bend and displaced bark ridges.
+            Vec3 du = surface(t, u + .0005f) - surface(t, u - .0005f);
+            Vec3 dt = surface(t + .0005f, u) - surface(t - .0005f, u);
             outU = u;
             outV = t * length;
-            outNorm = Normalize(radial);
-            return center + radial * (rBase * barkDisp);
+            outNorm = Normalize(Cross(Normalize(du), Normalize(dt)));
+            return surface(t, u);
         };
 
         for (int seg = 0; seg < segs; ++seg) {
@@ -161,24 +328,25 @@ struct Builder {
                 Vec3 p2 = ringPoint(seg + 1, i, u2, v2, n2);
                 Vec3 p3 = ringPoint(seg + 1, iNext, u3, v3, n3);
                 if (iNext == 0) { u1 = 1.f; u3 = 1.f; }
-                Vertex vp0 = vert(p0, n0, mat, offset, u0, v0);
-                Vertex vp1 = vert(p1, n1, mat, offset, u1, v1);
-                Vertex vp2 = vert(p2, n2, mat, offset, u2, v2);
-                Vertex vp3 = vert(p3, n3, mat, offset, u3, v3);
-                tri(vp0, vp2, vp1);
-                tri(vp1, vp2, vp3);
+                bool cut = mat == Firewood && cosf((u0 + .5f / sides) * 2.f * pi) < -.38f;
+                int surfaceMat = cut ? SplitWood : mat;
+                if (cut) n0 = n1 = n2 = n3 = side * -1.f;
+                Vertex vp0 = vert(p0, n0, surfaceMat, offset, u0, v0);
+                Vertex vp1 = vert(p1, n1, surfaceMat, offset, u1, v1);
+                Vertex vp2 = vert(p2, n2, surfaceMat, offset, u2, v2);
+                Vertex vp3 = vert(p3, n3, surfaceMat, offset, u3, v3);
+                tri(vp0, vp1, vp2);
+                tri(vp1, vp3, vp2);
 
                 if (mat == Firewood && seg == 0) {
-                    float a0 = u0 * 2.f * pi, a1 = u1 * 2.f * pi;
                     tri(vert(a, axis * -1.f, EndGrain, offset, .5f, .5f),
-                        vert(p0, axis * -1.f, EndGrain, offset, .5f + .5f * cosf(a0), .5f + .5f * sinf(a0)),
-                        vert(p1, axis * -1.f, EndGrain, offset, .5f + .5f * cosf(a1), .5f + .5f * sinf(a1)));
+                        vert(p1, axis * -1.f, EndGrain, offset, .5f + .5f * Dot(p1 - a, side) / radius, .5f + .5f * Dot(p1 - a, up) / radius),
+                        vert(p0, axis * -1.f, EndGrain, offset, .5f + .5f * Dot(p0 - a, side) / radius, .5f + .5f * Dot(p0 - a, up) / radius));
                 }
                 if (mat == Firewood && seg == segs - 1) {
-                    float a0 = u0 * 2.f * pi, a1 = u1 * 2.f * pi;
                     tri(vert(b, axis, EndGrain, offset, .5f, .5f),
-                        vert(p2, axis, EndGrain, offset, .5f + .5f * cosf(a0), .5f + .5f * sinf(a0)),
-                        vert(p3, axis, EndGrain, offset, .5f + .5f * cosf(a1), .5f + .5f * sinf(a1)));
+                        vert(p2, axis, EndGrain, offset, .5f + .5f * Dot(p2 - b, side) / endRadius, .5f + .5f * Dot(p2 - b, up) / endRadius),
+                        vert(p3, axis, EndGrain, offset, .5f + .5f * Dot(p3 - b, side) / endRadius, .5f + .5f * Dot(p3 - b, up) / endRadius));
                 }
             }
         }
@@ -199,9 +367,11 @@ struct Builder {
                 float theta = 2.f * pi * i / sides + spin + .12f * (j % 2);
                 float phi = pi * j / rings;
                 Vec3 dir{cosf(theta) * sinf(phi), cosf(phi), sinf(theta) * sinf(phi)};
+                if (j == 0 || j == rings) dir = {0.f, j == 0 ? 1.f : -1.f, 0.f};
                 float n1 = noise(dir.x * 2.4f + sx, dir.z * 2.4f + sz + dir.y * 2.0f);
                 float n2 = noise(dir.x * 5.6f - sx, dir.z * 5.6f + sz - dir.y * 4.9f);
-                float bump = .80f + .28f * n1 + .11f * n2;
+                float detail = noise(dir.x * 13.f + sx, dir.z * 13.f - sz + dir.y * 9.f);
+                float bump = .80f + .28f * n1 + .11f * n2 + .028f * (detail - .5f);
                 float d0 = std::max(0.f, Dot(dir, c0) - .60f);
                 float d1 = std::max(0.f, Dot(dir, c1) - .64f);
                 float d2 = std::max(0.f, Dot(dir, c2) - .66f);
@@ -216,19 +386,37 @@ struct Builder {
             for (int i = 0; i < sides; ++i) {
                 int k = (i + 1) % sides;
                 int i0 = j * sides + i, i1 = (j + 1) * sides + i, i2 = j * sides + k, i3 = (j + 1) * sides + k;
-                Vec3 fn1 = Cross(pts[i1] - pts[i0], pts[i2] - pts[i0]);
-                Vec3 fn2 = Cross(pts[i1] - pts[i2], pts[i3] - pts[i2]);
+                Vec3 fn1 = Cross(pts[i2] - pts[i0], pts[i1] - pts[i0]);
+                Vec3 fn2 = Cross(pts[i3] - pts[i2], pts[i1] - pts[i2]);
                 norms[i0] = norms[i0] + fn1; norms[i1] = norms[i1] + fn1 + fn2;
                 norms[i2] = norms[i2] + fn1 + fn2; norms[i3] = norms[i3] + fn2;
             }
         }
-        for (auto& nm : norms) nm = Length(nm) > 1e-7f ? Normalize(nm) : Vec3{0.f, 1.f, 0.f};
+        for (auto& nm : norms) {
+            float length = Length(nm);
+            nm = length > 1e-10f ? nm / length : Vec3{0.f, 1.f, 0.f};
+        }
+        auto corner = [&](int index, Vec3 face) {
+            Vec3 n = norms[index];
+            // A sharp chip must keep its shading normal in the face hemisphere.
+            // Unconstrained averaging can turn the underside of a crevice inside out.
+            float facing = Dot(n, face);
+            if (facing < .12f) n = Normalize(n + face * (.12f - facing));
+            return vert(pts[index], n, mat, tint);
+        };
+        auto faceNormal = [](Vec3 a, Vec3 b) {
+            Vec3 n = Cross(a, b);
+            float length = Length(n);
+            return length > 1e-12f ? n / length : Vec3{0.f, 1.f, 0.f};
+        };
         for (int j = 0; j < rings; ++j) {
             for (int i = 0; i < sides; ++i) {
                 int k = (i + 1) % sides;
                 int i0 = j * sides + i, i1 = (j + 1) * sides + i, i2 = j * sides + k, i3 = (j + 1) * sides + k;
-                tri(vert(pts[i0], norms[i0], mat, tint), vert(pts[i1], norms[i1], mat, tint), vert(pts[i2], norms[i2], mat, tint));
-                tri(vert(pts[i2], norms[i2], mat, tint), vert(pts[i1], norms[i1], mat, tint), vert(pts[i3], norms[i3], mat, tint));
+                Vec3 a = faceNormal(pts[i2] - pts[i0], pts[i1] - pts[i0]);
+                Vec3 b = faceNormal(pts[i3] - pts[i2], pts[i1] - pts[i2]);
+                tri(corner(i0, a), corner(i2, a), corner(i1, a));
+                tri(corner(i2, b), corner(i3, b), corner(i1, b));
             }
         }
     }
@@ -262,7 +450,7 @@ struct Builder {
         }
     }
 
-    void hearth() {
+    void hearth(const std::vector<std::vector<RockVertex>>& scannedRocks) {
         ashMound();
 
         // Dense bed of glowing jagged charcoal & embers
@@ -281,12 +469,11 @@ struct Builder {
             float r = random(.76f, .96f);
             Vec3 base{cosf(a) * r, .15f, sinf(a) * r};
             Vec3 top{cosf(a + 2.15f) * random(.16f, .30f), random(.70f, 1.05f), sinf(a + 2.15f) * random(.16f, .30f)};
-            log(base, top, random(.115f, .165f), random(.075f, .115f), Firewood, 16, 5, random(-.03f, .035f));
+            log(base, top, random(.115f, .165f), random(.075f, .115f), Firewood, 32, 12, random(-.03f, .035f));
         }
         // Lower cross-logs nestled deep in the coals
-        log({-.84f, .18f, -.44f}, {.68f, .27f, -.18f}, .12f, .145f, Firewood, 16, 5, .02f);
-        log({-.52f, .19f, .64f}, {.72f, .24f, -.38f}, .11f, .135f, Firewood, 16, 5, -.02f);
-        log({.35f, .16f, -.72f}, {-.48f, .38f, .52f}, .095f, .115f, Firewood, 14, 4, .015f);
+        for (const auto& wood : hearthCrossLogs)
+            log(wood.base, wood.tip, wood.radius, wood.tipRadius, Firewood, wood.sides, wood.segments, wood.bend);
 
         // Fallen twigs & spare kindling around the outside of the hearth
         for (int i = 0; i < 24; ++i) {
@@ -302,15 +489,28 @@ struct Builder {
         }
 
         // Hero foreground boulder cluster (bottom right, grounded with satellite pebbles)
-        auto boulder = [&](float x, float z, Vec3 dim) {
-            float y = groundHeight(x, z) + dim.y * .16f;
-            rock({x, y, z}, dim, Stone, 9, 14);
+        auto boulder = [&](size_t index, float x, float z, Vec3 dim) {
+            float y = groundHeight(x, z);
+            if (scannedRocks.empty()) {
+                rock({x, y + dim.y * .16f, z}, dim, Stone, 18, 28);
+                return;
+            }
+            float scale = 2.f * std::max(dim.x, dim.z);
+            float angle = float(index) * 2.3999632f + .48f;
+            float cs = cosf(angle), sn = sinf(angle);
+            auto rotate = [&](Vec3 p) { return Vec3{p.x * cs - p.z * sn, p.y, p.x * sn + p.z * cs}; };
+            Vec3 anchor{x, y - .07f * scale, z};
+            for (const auto& point : scannedRocks[index % scannedRocks.size()]) {
+                v.push_back(vert(anchor + rotate(point.position) * scale, rotate(point.normal),
+                                 MossRock, 1.f, point.u, point.v));
+            }
         };
-        boulder(1.78f, -3.55f, {.44f, .24f, .34f});
-        boulder(2.22f, -3.32f, {.19f, .12f, .16f});
-        boulder(1.42f, -3.72f, {.13f, .08f, .11f});
-        boulder(-2.45f, -3.15f, {.36f, .19f, .29f});
-        boulder(-2.78f, -2.92f, {.16f, .09f, .14f});
+        boulder(0, 1.78f, -3.55f, {.44f, .24f, .34f});
+        boulder(1, 2.22f, -3.32f, {.19f, .12f, .16f});
+        boulder(2, 1.42f, -3.72f, {.13f, .08f, .11f});
+        boulder(3, -2.45f, -3.15f, {.36f, .19f, .29f});
+        boulder(4, -2.78f, -2.92f, {.16f, .09f, .14f});
+        if (!scannedRocks.empty()) boulder(5, -6.2f, 2.25f, {.62f, .30f, .51f});
 
         // Scattered field stones & pebbles across the clearing
         for (int i = 0; i < 260; ++i) {
@@ -323,35 +523,72 @@ struct Builder {
         }
     }
 
-    // Lush, multi-tier curved 3D meadow grass, wild dry reeds & woodland herbs
+    void seedStem(Vec3 root, float height, float angle, float tone) {
+        Vec3 direction{cosf(angle), 0.f, sinf(angle)};
+        Vec3 side{-direction.z, 0.f, direction.x};
+        Vec3 up{0.f, 1.f, 0.f};
+        auto center = [&](float f) { return root + (up * f + direction * (.27f * f * f)) * height; };
+        auto stem = [&](Vec3 p, float u, float f) { return vert(p, direction, GrassSeed, tone, u, f); };
+        for (Vec3 width : {side * .0018f, direction * .0017f}) {
+            for (int j = 0; j < 3; ++j) {
+                float a = j / 3.f, b = (j + 1) / 3.f;
+                Vec3 bottom = center(a), top = center(b);
+                tri(stem(bottom - width, 0.f, a), stem(bottom + width, 1.f, a), stem(top - width, 0.f, b));
+                tri(stem(top - width, 0.f, b), stem(bottom + width, 1.f, a), stem(top + width, 1.f, b));
+            }
+        }
+        for (int j = 0; j < 6; ++j) {
+            float f = .69f + .045f * j;
+            float phase = angle + j * 2.4f;
+            Vec3 branch{cosf(phase), 0.f, sinf(phase)};
+            Vec3 stemRoot = center(f);
+            Vec3 seed = stemRoot + branch * (height * (.12f - .011f * j)) + up * (height * .064f);
+            Vec3 seedSide{-branch.z * .004f, 0.f, branch.x * .004f};
+            float nextF = f + .055f;
+            tri(stem(stemRoot, .5f, f), stem(seed - seedSide * .28f, 0.f, nextF), stem(seed + seedSide * .28f, 1.f, nextF));
+            Vec3 tip = seed + up * .026f + branch * .006f;
+            Vec3 keel = seed + up * .009f + branch * .004f;
+            tri(stem(seed - seedSide, 0.f, nextF), stem(keel, .5f, nextF), stem(tip, .5f, nextF + .04f));
+            tri(stem(keel, .5f, nextF), stem(seed + seedSide, 1.f, nextF), stem(tip, .5f, nextF + .04f));
+        }
+    }
+
     void meadow() {
-        auto addBlade = [&](Vec3 root, float angle, float h, float w, float droop, float tint, bool detailed, bool seedHead) {
+        auto addBlade = [&](Vec3 root, float angle, float h, float w, float droop, float tint, bool detailed) {
             float cs = cosf(angle), sn = sinf(angle);
             Vec3 side{sn * w, 0.f, -cs * w};
             Vec3 dir{cs, 0.f, sn};
             Vec3 normal = Normalize({-cs * .45f, .82f, -sn * .45f});
 
             if (detailed) {
-                // 3-segment gracefully arching blade (5 triangles)
-                Vec3 p1 = root + Vec3{0.f, h * .38f, 0.f} + dir * (h * droop * .14f);
-                Vec3 p2 = root + Vec3{0.f, h * .74f, 0.f} + dir * (h * droop * .48f);
-                Vec3 tip = root + Vec3{0.f, h * (1.f - droop * .12f), 0.f} + dir * (h * droop);
-                Vec3 n1 = Normalize(normal + Vec3{0.f, .12f, 0.f});
-                Vec3 n2 = Normalize(dir * .38f + Vec3{0.f, .92f, 0.f});
-                auto bv = [&](Vec3 p, Vec3 n, float u, float v) { return vert(p, n, Grass, tint, u, v); };
-                auto l0 = bv(root - side, normal, 0.f, 0.f),      r0 = bv(root + side, normal, 1.f, 0.f);
-                auto l1 = bv(p1 - side * .78f, n1, 0.f, .38f),    r1 = bv(p1 + side * .78f, n1, 1.f, .38f);
-                auto l2 = bv(p2 - side * .42f, n2, 0.f, .74f),    r2 = bv(p2 + side * .42f, n2, 1.f, .74f);
-                auto vt = bv(tip, n2, .5f, 1.f);
-                tri(l0, r0, l1); tri(r0, r1, l1);
-                tri(l1, r1, l2); tri(r1, r2, l2);
-                tri(l2, r2, vt);
-                if (seedHead) {
-                    Vec3 head = tip + dir * .035f + Vec3{0.f, .058f, 0.f};
-                    tri(vert(tip - side * .65f, n2, GrassSeed, tint, 0.f, .85f),
-                        vert(tip + side * .65f, n2, GrassSeed, tint, 1.f, .85f),
-                        vert(head, n2, GrassSeed, tint, .5f, 1.f));
+                const Vec3 up{0.f, 1.f, 0.f};
+                const int segments = w > .0058f ? 6 : 4;
+                auto spine = [&](float t) {
+                    return root + (up * (1.22f - .24f * t - .34f * droop * t * t) +
+                                   dir * (droop * (.06f + .94f * t))) * (h * t);
+                };
+                auto row = [&](float t) -> std::array<Vertex, 3> {
+                    float rise = 1.22f - .48f * t - 1.02f * droop * t * t;
+                    float run = droop * (.06f + 1.88f * t);
+                    Vec3 n = Normalize(up * run - dir * rise);
+                    Vec3 center = spine(t);
+                    float width = (1.f - t) * (.72f + .31f * sinf(pi * t));
+                    Vec3 edge = (side + n * (w * (tint - .44f) * t)) * width;
+                    Vec3 fold = center + n * (w * .17f * width);
+                    Vec3 sideNormal = Normalize(side) * .17f;
+                    return {vert(center - edge, Normalize(n - sideNormal), Grass, tint, 0.f, t),
+                            vert(fold, n, Grass, tint, .5f, t),
+                            vert(center + edge, Normalize(n + sideNormal), Grass, tint, 1.f, t)};
+                };
+                auto bottom = row(0.f);
+                for (int j = 1; j < segments; ++j) {
+                    auto top = row(float(j) / segments);
+                    tri(bottom[0], bottom[1], top[0]); tri(bottom[1], top[1], top[0]);
+                    tri(bottom[1], bottom[2], top[1]); tri(bottom[2], top[2], top[1]);
+                    bottom = top;
                 }
+                Vertex tip = row(1.f)[1];
+                tri(bottom[0], bottom[1], tip); tri(bottom[1], bottom[2], tip);
             } else {
                 // 2-segment midground blade (3 triangles)
                 Vec3 mid = root + Vec3{0.f, h * .60f, 0.f} + dir * (h * droop * .28f);
@@ -363,51 +600,56 @@ struct Builder {
             }
         };
 
-        // Pass 1: Hero Foreground & Midground Lush Clumped Grass (high density around clearing)
-        for (int i = 0; i < 42000; ++i) {
+        for (int i = 0; i < 35500; ++i) {
             float a = random(0.f, 2.f * pi);
-            float r = 1.24f + powf(random(), .82f) * 14.5f;
+            float r = 1.29f + powf(random(), .79f) * 15.f;
             float x = r * cosf(a), z = r * sinf(a);
-            // Natural wear/bare earth right around the hearth stones + organic patchiness
-            float cover = fbm(x * .52f + 1.3f, z * .52f - .7f);
-            float hearthClear = smooth(1.24f, 2.65f, r);
-            if (random() > (.22f + .88f * cover) * (.28f + .72f * hearthClear)) continue;
+            float cover = meadowCover(x, z);
+            if (random() > .018f + .80f * cover) continue;
+            if (r < 4.3f && std::any_of(rainBasins.begin(), rainBasins.end(), [&](const RainBasin& basin) {
+                return basinDistance(basin, x, z) < 1.02f;
+            })) continue;
             // Avoid growing right through the hero foreground boulder
             if (hypotf(x - 1.78f, z + 3.55f) < .42f) continue;
 
-            float baseH = random(.065f, .24f) * (.55f + .95f * cover) * (.65f + .35f * hearthClear);
-            float clumpTint = random();
-            int blades = r < 7.5f ? 6 : 4;
+            float growth = fbm(x * .21f + 9.f, z * .21f - 2.f);
+            bool fescue = random() < .32f + .62f * (1.f - growth);
+            float baseH = random(.088f, .245f) * (.61f + .82f * cover);
+            float clumpTint = std::clamp(random(.05f, 1.1f) - growth * .28f, 0.f, 1.f);
+            int blades = (fescue ? 8 : 5) + int(random(0.f, 4.f) * cover);
             bool detailed = (r < 8.5f);
             for (int j = 0; j < blades; ++j) {
                 float angle = random(0.f, 2.f * pi);
-                float reach = random(.008f, .105f);
+                float reach = random(.009f, fescue ? .064f : .16f);
                 float bx = x + cosf(angle) * reach;
                 float bz = z + sinf(angle) * reach;
-                float h = baseH * random(.58f, 1.55f);
-                float w = random(.0055f, .0135f) * (detailed ? 1.f : 1.15f);
-                float droop = random(.38f, .88f);
+                float h = baseH * random(.40f, 1.44f);
+                float w = (fescue ? random(.0019f, .0047f) : random(.006f, .012f)) * (detailed ? 1.f : 1.23f);
+                float droop = fescue ? random(.38f, 1.45f) : random(.48f, 1.16f);
                 float bTint = std::clamp(clumpTint + random(-.14f, .14f), 0.f, 1.f);
-                Vec3 root{bx, groundHeight(bx, bz) - .022f, bz};
-                addBlade(root, angle + random(-.35f, .35f), h, w, droop, bTint, detailed, j == 0 && bTint > .84f);
+                Vec3 root{bx, groundHeight(bx, bz) - .015f, bz};
+                addBlade(root, angle + random(-.49f, .49f), h, w, droop, bTint, detailed);
             }
+            if (fescue && r < 9.f && baseH > .14f && clumpTint > .49f && random() < .16f)
+                seedStem({x, groundHeight(x, z) - .016f, z}, baseH * random(1.62f, 2.16f), a, clumpTint);
         }
 
-        // Pass 2: Farther Clearing Meadow Carpet (r = 12m .. 34m)
+        // Pass 2: Farther meadow carpet with larger, quieter density variation.
         for (int i = 0; i < 24000; ++i) {
             float a = random(0.f, 2.f * pi);
             float r = 11.5f + powf(random(), .78f) * 23.5f;
             float x = r * cosf(a), z = r * sinf(a);
-            float cover = fbm(x * .38f, z * .38f);
-            if (random() > .32f + .78f * cover) continue;
-            float baseH = random(.12f, .31f) * (.68f + .65f * cover);
+            float cover = meadowCover(x, z);
+            if (random() > .026f + .83f * cover) continue;
+            float baseH = random(.11f, .28f) * (.52f + .98f * cover);
             float tint = random();
-            for (int j = 0; j < 4; ++j) {
+            int blades = 4 + int(random(0.f, 4.f) * cover);
+            for (int j = 0; j < blades; ++j) {
                 float angle = random(0.f, 2.f * pi);
-                float reach = random(.02f, .16f);
+                float reach = random(.012f, .12f);
                 float bx = x + cosf(angle) * reach, bz = z + sinf(angle) * reach;
                 Vec3 root{bx, groundHeight(bx, bz) - .025f, bz};
-                addBlade(root, angle, baseH * random(.7f, 1.4f), random(.010f, .019f), random(.42f, .78f), tint, false, false);
+                addBlade(root, angle, baseH * random(.49f, 1.45f), random(.005f, .014f), random(.42f, 1.17f), tint, false);
             }
         }
 
@@ -420,65 +662,200 @@ struct Builder {
             float baseY = groundHeight(x, z) - .02f;
             float frondH = random(.22f, .44f);
             float tint = random(.04f, .24f); // deep rich fern green
-            int fronds = 9;
+            int fronds = 7;
             for (int k = 0; k < fronds; ++k) {
                 float fa = 2.f * pi * k / fronds + random(-.22f, .22f);
-                addBlade({x, baseY, z}, fa, frondH * random(.75f, 1.25f), random(.024f, .038f), random(.78f, 1.15f), tint, true, false);
+                Vec3 direction{cosf(fa), 0.f, sinf(fa)};
+                Vec3 side{-direction.z, 0.f, direction.x};
+                float length = frondH * random(.85f, 1.3f);
+                auto rachis = [&](float f) {
+                    return Vec3{x, baseY, z} + direction * (length * f) + Vec3{0.f, length * (.9f * f - .55f * f * f), 0.f};
+                };
+                for (int j = 1; j < 9; ++j) {
+                    float f = float(j) / 9.f;
+                    Vec3 center = rachis(f);
+                    float leafLength = length * .28f * powf(sinf(pi * f), .85f);
+                    for (float sign : {-1.f, 1.f}) {
+                        Vec3 leafTip = center + side * (sign * leafLength) + direction * (leafLength * .45f) + Vec3{0.f, leafLength * .12f, 0.f};
+                        Vec3 mid = (center + leafTip) * .5f + Vec3{0.f, leafLength * .09f, 0.f};
+                        Vec3 width = direction * (leafLength * .16f);
+                        Vec3 n = Normalize(Vec3{0.f, 1.f, 0.f} + side * (sign * .2f));
+                        auto leaf = [&](Vec3 p, float u) { return vert(p, n, Grass, tint, u, .35f + .65f * f); };
+                        tri(leaf(center, .5f), leaf(mid - width, 0.f), leaf(mid, .5f));
+                        tri(leaf(center, .5f), leaf(mid, .5f), leaf(mid + width, 1.f));
+                        tri(leaf(mid - width, 0.f), leaf(leafTip, .5f), leaf(mid, .5f));
+                        tri(leaf(mid, .5f), leaf(leafTip, .5f), leaf(mid + width, 1.f));
+                    }
+                }
+            }
+        }
+    }
+
+    void wildflowers() {
+        const Vec3 up{0.f, 1.f, 0.f};
+        const Vec3 patches[] = {{-2.29f, 0.f, -3.22f}, {2.42f, 0.f, -3.52f}, {-2.86f, 0.f, -.94f},
+                                {3.24f, 0.f, -.48f}, {-3.28f, 0.f, 2.7f}, {2.74f, 0.f, 4.2f},
+                                {-4.20f, 0.f, 6.2f}, {1.18f, 0.f, 8.9f}, {4.6f, 0.f, 7.3f}};
+        for (auto patch : patches) {
+            int plants = int(random(3.f, 7.9f));
+            for (int i = 0; i < plants; ++i) {
+                float angle = random(0.f, 2.f * pi), reach = random(.03f, .48f);
+                float x = patch.x + cosf(angle) * reach, z = patch.z + sinf(angle) * reach;
+                if (hypotf(x - 1.78f, z + 3.55f) < .43f) continue;
+                Vec3 root{x, groundHeight(x, z) - .012f, z};
+                float size = random(.77f, 1.22f), hue = random(.16f, .78f);
+                float stemHeight = size * random(.24f, .39f);
+                auto leaf = [&](Vec3 p, Vec3 n, float u) {
+                    return vert(p, n, ForbLeaf, hue, u, std::clamp((p.y - root.y) / stemHeight, 0.f, 1.f));
+                };
+
+                // Basal arrow-shaped leaves. The two lobes point back towards the petiole.
+                for (int j = 0; j < 5; ++j) {
+                    float heading = angle + j * 1.256637f + random(-.27f, .27f);
+                    Vec3 dir{cosf(heading), 0.f, sinf(heading)}, side{-dir.z, 0.f, dir.x};
+                    float len = size * random(.096f, .174f);
+                    Vec3 joint = root + dir * (len * .34f) + up * (len * .43f);
+                    Vec3 rib = joint + dir * (len * .38f) + up * (len * .29f);
+                    Vec3 tip = joint + dir * len + up * (len * random(.13f, .47f));
+                    Vec3 n = Normalize(up - dir * .42f);
+                    tri(leaf(root - side * .003f, n, .15f), leaf(root + side * .003f, n, .85f), leaf(joint, n, .5f));
+                    for (float sign : {-1.f, 1.f}) {
+                        Vec3 lobe = joint - dir * (len * .22f) + side * (len * .26f * sign) - up * (len * .06f);
+                        Vec3 shoulder = rib + side * (len * .27f * sign) - up * (len * .10f);
+                        Vec3 tilted = Normalize(n + side * (.36f * sign));
+                        float edgeU = sign < 0.f ? .0f : 1.f;
+                        tri(leaf(joint, tilted, .5f), leaf(lobe, tilted, edgeU), leaf(rib, tilted, .5f));
+                        tri(leaf(lobe, tilted, edgeU), leaf(shoulder, tilted, edgeU), leaf(rib, tilted, .5f));
+                        tri(leaf(rib, tilted, .5f), leaf(shoulder, tilted, edgeU), leaf(tip, tilted, .5f));
+                    }
+                }
+
+                Vec3 direction{cosf(angle), 0.f, sinf(angle)};
+                Vec3 side{-direction.z, 0.f, direction.x};
+                Vec3 stemTop = root + up * stemHeight + direction * (stemHeight * .20f);
+                Vec3 stemMid = (root + stemTop) * .5f - direction * .023f;
+                for (Vec3 width : {side * .0031f, direction * .0025f}) {
+                    auto strip = [&](Vec3 a, Vec3 b) {
+                        tri(leaf(a - width, side, 0.f), leaf(a + width, side, 1.f), leaf(b - width, side, 0.f));
+                        tri(leaf(b - width, side, 0.f), leaf(a + width, side, 1.f), leaf(b + width, side, 1.f));
+                    };
+                    strip(root, stemMid);
+                    strip(stemMid, stemTop);
+                }
+
+                Vec3 face = Normalize(up + direction * random(.28f, .73f));
+                Vec3 axis = Cross(face, side);
+                float centerRadius = size * random(.011f, .018f);
+                Vec3 crown = stemTop + face * .007f;
+                int rays = int(random(12.f, 18.f));
+                auto disk = [&](Vec3 p, float u, float grain) { return vert(p, face, FlowerDisk, grain, u, 1.f); };
+                for (int k = 0; k < rays; ++k) {
+                    float phase = angle + 2.f * pi * float(k) / rays;
+                    float next = phase + 2.f * pi / rays;
+                    Vec3 ray = axis * cosf(phase) + side * sinf(phase);
+                    Vec3 rayNext = axis * cosf(next) + side * sinf(next);
+                    Vec3 across = Cross(ray, face);
+                    Vec3 rim = stemTop + ray * centerRadius, rimNext = stemTop + rayNext * centerRadius;
+                    float grain = random();
+                    tri(disk(rim, 0.f, grain), disk(rimNext, 1.f, grain), disk(crown, .5f, grain));
+                    float length = size * random(.027f, .050f), width = length * random(.15f, .24f);
+                    Vec3 shoulder = rim + ray * (length * .59f) + face * (length * .13f);
+                    Vec3 end = rim + ray * length + face * (length * random(-.16f, .15f));
+                    auto petal = [&](Vec3 p, float u) { return vert(p, Normalize(face + ray * .18f), Petal, hue, u, 1.f); };
+                    tri(petal(rim, .5f), petal(shoulder + across * width, 1.f), petal(shoulder - across * width, 0.f));
+                    tri(petal(shoulder - across * width, 0.f), petal(shoulder + across * width, 1.f), petal(end, .5f));
+                }
             }
         }
     }
 
     // Lush 3D Alpine Spruce / Fir with crossed multi-layered drooping boughs
-    void pine(float x, float z, float h) {
-        Vec3 base{x, groundHeight(x, z) - .22f, z};
-        const float hue = random(.10f, .92f);
-        const float wid = h * random(.135f, .215f);
-        Vec3 lean{random(-.035f, .035f) * h, 0.f, random(-.035f, .035f) * h};
-        Vec3 top = base + Vec3{0.f, h * .99f, 0.f} + lean;
-        log(base, top, h * .018f, h * .0025f, Trunk, 7, 1, 0.f);
+    enum class Crown { Spruce, Pine, Sapling };
 
-        int whorls = h > 6.5f ? 22 : (h > 4.2f ? 17 : 12);
+    void pine(float x, float z, float h, Crown form) {
+        size_t first = v.size();
+        Vec3 base{x, groundHeight(x, z) - .22f, z};
+        bool spruce = form == Crown::Spruce;
+        bool open = form == Crown::Pine;
+        const float hue = random(.14f, .88f);
+        const float wid = h * (spruce ? random(.159f, .231f) : open ? random(.128f, .203f) : random(.18f, .25f));
+        const float start = spruce ? random(.102f, .22f) : open ? random(.27f, .47f) : random(.06f, .17f);
+        const float bendScale = open ? .062f : .034f;
+        Vec3 lean{random(-bendScale, bendScale) * h, 0.f, random(-bendScale, bendScale) * h};
+        Vec3 top = base + Vec3{0.f, h * .99f, 0.f} + lean;
+        float thinSide = random(0.f, 2.f * pi);
+        float narrow = random(.07f, open ? .37f : .24f);
+        bool close = hypotf(x, z) < 34.f;
+        log(base, top, h * .018f, h * .0025f, Trunk, close ? 12 : 7, close ? 6 : 1, close ? h * .012f : 0.f);
+
+        int whorls = open ? (h > 5.f ? 16 : 11) : (h > 6.5f ? 22 : (h > 4.2f ? 17 : 13));
         for (int j = 0; j < whorls; ++j) {
-            float f = float(j) / float(whorls);
-            float level = .09f + .89f * f;
-            // Classic alpine spruce conical silhouette with irregular natural width
-            float crownProfile = powf(1.f - f, .78f) * (.62f + .38f * smooth(0.f, .20f, f));
-            float radius = wid * crownProfile * random(.84f, 1.16f);
-            int count = std::max(4, int(9.5f - 4.5f * f));
+            float f = (float(j) + random(.08f, .80f)) / float(whorls);
+            float level = start + (.99f - start) * f;
+            float crownProfile = powf(1.f - f, spruce ? .78f : .52f);
+            crownProfile *= open ? .34f + .82f * smooth(.0f, .31f, f) : .62f + .38f * smooth(.0f, .17f, f);
+            float radius = wid * crownProfile * random(.82f, 1.21f);
+            int count = std::max(4, int(random(open ? 7.2f : 9.0f, open ? 9.2f : 12.0f) - 4.2f * f));
             float rotation = random(0.f, 2.f * pi);
             Vec3 whorlCenter = base + (top - base) * level;
 
             for (int k = 0; k < count; ++k) {
-                float a = rotation + 2.f * pi * k / count + random(-.24f, .24f);
+                float a = rotation + 2.f * pi * k / count + random(-.37f, .37f);
+                float exposure = .5f + .5f * cosf(a - thinSide + f * 1.2f);
+                if (f < .70f && random() < narrow * exposure * (open ? .62f : .41f)) continue;
                 Vec3 dir{cosf(a), 0.f, sinf(a)};
                 Vec3 side{-dir.z, 0.f, dir.x};
-                float len = radius * random(.78f, 1.24f);
-                float spread = len * random(.40f, .62f);
-                float droopMid = h * (.048f * (1.f - f * .65f));
-                float droopTip = h * (random(.085f, .135f) * (1.f - f * .58f));
+                float len = radius * (1.f - narrow * exposure) * random(.66f, 1.34f);
+                float spread = len * random(open ? .37f : .48f, open ? .58f : .72f);
+                float droopMid = h * (spruce ? .052f : .027f) * (1.f - f * .70f);
+                float droopTip = h * (spruce ? random(.079f, .137f) : random(-.030f, .078f)) * (1.f - f * .64f);
 
-                Vec3 root = whorlCenter + Vec3{0.f, h * .045f, 0.f};
+                Vec3 root = whorlCenter + Vec3{0.f, h * random(.022f, .052f), 0.f};
                 Vec3 mid  = root + dir * (len * .46f) - Vec3{0.f, droopMid, 0.f};
                 Vec3 tip  = root + dir * len          - Vec3{0.f, droopTip, 0.f};
+                if (close && (open || j % 2 == 0) && f < .78f)
+                    log(root, tip, h * .004f * (1.f - f), .003f, Trunk, 5, 2, -.012f);
                 Vec3 norm = Normalize(dir * .48f + Vec3{0.f, .86f, 0.f});
 
-                auto leaf = [&](Vec3 p, Vec3 n, float u, float v) { return vert(p, n, Needles, hue, u, v); };
-                // Primary horizontal drooping bough fan
-                auto l  = leaf(root - side * spread * .68f, norm, 0.f, 0.f);
-                auto r  = leaf(root + side * spread * .68f, norm, 1.f, 0.f);
-                auto m  = leaf(mid  - side * spread,        norm, 0.f, .48f);
-                auto n  = leaf(mid  + side * spread,        norm, 1.f, .48f);
-                auto tl = leaf(tip  - side * spread * .62f, norm, 0.f, 1.f);
-                auto tr = leaf(tip  + side * spread * .62f, norm, 1.f, 1.f);
-                tri(l, r, m); tri(r, n, m); tri(m, n, tl); tri(n, tr, tl);
+                float branchHue = std::clamp(hue + random(-.16f, .16f), 0.f, 1.f);
+                auto leaf = [&](Vec3 p, Vec3 n, float u, float v) { return vert(p, n, Needles, branchHue, u, v); };
+                Vec3 firstLeaf = open ? root + dir * (len * .23f) : root;
+                auto spray = [&](Vec3 a, Vec3 m, Vec3 b, Vec3 across, Vec3 normal, float size) {
+                    Vec3 span = across * size;
+                    auto l = leaf(a - span * .60f, normal, 0.f, 0.f);
+                    auto r = leaf(a + span * .60f, normal, 1.f, 0.f);
+                    auto ml = leaf(m - span, normal, 0.f, .49f);
+                    auto mr = leaf(m + span, normal, 1.f, .49f);
+                    auto bl = leaf(b - span * .56f, normal, 0.f, 1.f);
+                    auto br = leaf(b + span * .56f, normal, 1.f, 1.f);
+                    tri(l, r, ml); tri(r, mr, ml); tri(ml, mr, bl); tri(mr, br, bl);
+                };
+                bool separateShoots = close && len > .42f;
+                spray(firstLeaf, mid, tip, side, norm, spread * (separateShoots ? .47f : 1.f));
+                if (separateShoots) {
+                    // Stagger lateral shoots along the actual bent bough. Each one
+                    // has its own outward angle, fall and upward-facing surface.
+                    for (int j = 0; j < 4; ++j) {
+                        float sign = (j % 2) ? -1.f : 1.f;
+                        float t = .14f + .18f * j + .09f * branchHue;
+                        Vec3 stem = (root * (1.f - t) + tip * t) + (mid - (root + tip) * .5f) * (4.f * t * (1.f - t));
+                        Vec3 out = Normalize(dir * (1.0f - t * .65f) + side * (sign * (.64f + .48f * t)));
+                        Vec3 up{0.f, 1.f, 0.f};
+                        Vec3 shoot = out * (len * (.47f - .18f * t)) - up * (len * (.12f + .07f * sign));
+                        Vec3 axis = Normalize(Cross(out, up + side * (.25f * sign)));
+                        Vec3 face = Normalize(Cross(axis, out));
+                        spray(stem, stem + shoot * .47f + up * (len * .054f), stem + shoot,
+                              axis, face, spread * (.32f + .15f * branchHue) * (1.f - .30f * t));
+                    }
+                }
 
                 // Secondary tilted 3D crest card for volumetric branch fullness from side angles
                 if ((k + j) % 2 == 0) {
                     Vec3 upTilt = Normalize(Vec3{0.f, .82f, 0.f} + side * .57f);
-                    float vSpread = spread * .56f;
+                    float vSpread = spread * (separateShoots ? .33f : .56f);
                     Vec3 cNorm = Normalize(dir * .35f + side * .75f + Vec3{0.f, .55f, 0.f});
-                    auto cl  = leaf(root - upTilt * vSpread * .55f, cNorm, 0.f, 0.f);
-                    auto cr  = leaf(root + upTilt * vSpread * .55f, cNorm, 1.f, 0.f);
+                    auto cl  = leaf(firstLeaf - upTilt * vSpread * .55f, cNorm, 0.f, 0.f);
+                    auto cr  = leaf(firstLeaf + upTilt * vSpread * .55f, cNorm, 1.f, 0.f);
                     auto cm  = leaf(mid  - upTilt * vSpread * .82f, cNorm, 0.f, .50f);
                     auto cn  = leaf(mid  + upTilt * vSpread * .82f, cNorm, 1.f, .50f);
                     auto ctl = leaf(tip  - upTilt * vSpread * .45f, cNorm, 0.f, 1.f);
@@ -487,34 +864,172 @@ struct Builder {
                 }
             }
         }
+        trees.push_back({first, v.size(), base, h});
     }
 
-    void forest() {
-        // Dense multi-depth alpine spruce forest wrapping the clearing and lower mountain flanks
+    void fir(const FirModel& model, float x, float z, float height, float yaw) {
+        Vec3 root{x, groundHeight(x, z) - .028f, z};
+        const float c = cosf(yaw), s = sinf(yaw);
+        auto rotate = [&](Vec3 p) { return Vec3{c * p.x - s * p.z, p.y, s * p.x + c * p.z}; };
+        size_t first = v.size();
+        for (const auto& part : model) {
+            for (auto index : part.indices) {
+                const auto& p = part.vertices[index];
+                float crownLight = part.material >= MatureFirBark ?
+                    .60f + .40f * smooth(.016f, .15f, hypotf(p.position.x, p.position.z)) : .50f;
+                v.push_back(vert(root + rotate(p.position) * height, rotate(p.normal), part.material, crownLight, p.u, p.v));
+            }
+        }
+        trees.push_back({first, v.size(), root, height});
+    }
+
+    void distantConifer(float x, float y, float z, float height, float spread, float hue, float spin) {
+        Vec3 root{x, y - .07f, z};
+        size_t first = v.size();
+        Vec3 lean{cosf(spin + .3f) * height * .09f, 0.f, sinf(spin + .3f) * height * .09f};
+        for (int whorl = 0; whorl < 4; ++whorl) {
+            float level = .19f + .20f * whorl;
+            float width = height * spread * (1.f - .22f * whorl);
+            Vec3 centre = root + lean * level + Vec3{0.f, height * level, 0.f};
+            Vec3 tip = centre + lean * .30f + Vec3{0.f, height * (whorl == 3 ? .244f : .34f), 0.f};
+            auto branch = [&](int point) {
+                float a = spin + .72f * whorl + float(point % 5) * 2.f * pi / 5.f;
+                Vec3 radial{cosf(a), 0.f, sinf(a)};
+                float edge = .81f + .19f * sinf(a * 2.f + spin);
+                auto normal = Normalize(radial + Vec3{0.f, .58f, 0.f});
+                return vert(centre + radial * (width * edge) - Vec3{0.f, width * .18f * edge, 0.f},
+                            normal, DistantConifer, hue, 0.f, level);
+            };
+            for (int j = 0; j < 5; ++j) {
+                auto a = branch(j), b = branch(j + 1);
+                tri(a, vert(tip, Normalize(a.normal + b.normal + Vec3{0.f, .72f, 0.f}), DistantConifer,
+                            hue, .5f, level + .2f), b);
+            }
+        }
+        trees.push_back({first, v.size(), root, height});
+    }
+
+    void forest(const std::vector<FirModel>& youngTrees, const std::vector<FirModel>& matureTrees,
+                const MountainSurface& surface) {
+        std::mt19937 scatter(193701);
+        std::uniform_real_distribution<float> unit(0.f, 1.f);
         for (int i = 0; i < 2900; ++i) {
-            float x = random(-108.f, 108.f), z = random(-104.f, 108.f);
+            float x = -108.f + 216.f * unit(scatter), z = -104.f + 212.f * unit(scatter);
             float r = hypotf(x, z);
             float gh = groundHeight(x, z);
             if (r < 14.5f || r > 118.f || gh > 22.f) continue;
             // Keep scenic corridor open straight ahead toward the mountain valley & moon
             if (z > 0.f && r < 38.f && fabsf(x - .18f * z) < 9.5f) continue;
             if (z > 20.f && fabsf(x - .34f * z) < 11.5f && r < 68.f) continue;
-            if (noise(x * .055f + 2.1f, z * .055f - 1.4f) < .24f) continue;
+            float grove = noise(x * .055f + 2.1f, z * .055f - 1.4f);
+            float woodland = .71f * grove + .29f * noise(x * .163f - 3.1f, z * .163f + 5.4f);
+            float density = .54f + grove * .76f;
+            float groveDensity = .19f + .87f * smooth(.29f, .64f, woodland);
+            density += (groveDensity - density) * smooth(31.f, 60.f, z);
+            if (grove < .23f || unit(scatter) > density) continue;
             float hScale = .68f + .62f * noise(x * .11f, z * .11f);
-            float h = random(3.2f, 9.4f) * hScale * (1.f - .28f * smooth(10.f, 22.f, gh));
-            pine(x, z, h);
+            float shape = unit(scatter);
+            float age = unit(scatter);
+            float h = (3.2f + 7.5f * powf(age, 1.38f)) * hScale * (1.f - .28f * smooth(10.f, 22.f, gh));
+            if (surface.size && z > 54.f) {
+                float regional = mountainBlend(x, z);
+                h *= 1.f - .72f * regional;
+                if (z >= 81.f && shape > 1.f - regional * (1.f - surface.forestCover(x, z))) continue;
+            }
+            Crown form = age < .12f ? Crown::Sapling : shape < .15f + .28f * (1.f - grove) ? Crown::Pine : Crown::Spruce;
+            pine(x, z, h, form);
+            if (z > 33.f && z < 76.f && woodland > .64f && shape > .52f) {
+                float a = shape * 53.f;
+                pine(x + cosf(a) * 2.8f, z + sinf(a) * 2.6f, h * (.45f + age * .21f), Crown::Sapling);
+            }
         }
-        // Carefully framed hero spruces catching subtle firelight and moonlight along the clearing edge
-        pine(-10.4f, 11.8f, 9.6f);
-        pine(-12.6f, 14.2f, 7.2f);
-        pine(-14.2f,  9.5f, 8.4f);
-        pine(-16.5f, 18.0f, 10.8f);
-        pine( 10.8f, 15.2f, 9.2f);
-        pine( 13.4f, 13.0f, 7.6f);
-        pine( 15.8f, 19.4f, 10.5f);
-        pine( -8.8f, 21.5f, 8.2f);
+        auto landmark = [&](size_t model, float x, float z, float h, float yaw, Crown fallback) {
+            if (model < matureTrees.size()) fir(matureTrees[model], x, z, h, yaw);
+            else pine(x, z, h, fallback);
+        };
+        landmark(0, -10.1f, 11.0f, 9.9f, .94f, Crown::Spruce);
+        landmark(1, -12.6f, 14.2f, 7.2f, 3.36f, Crown::Pine);
+        landmark(2, -14.2f, 9.5f, 8.4f, 2.67f, Crown::Spruce);
+        pine(-16.5f, 18.0f, 10.8f, Crown::Spruce);
+        landmark(1, 10.8f, 14.6f, 9.5f, 1.92f, Crown::Spruce);
+        landmark(2, 13.3f, 12.9f, 8.2f, -.71f, Crown::Pine);
+        landmark(0, 15.8f, 19.4f, 10.5f, 3.77f, Crown::Pine);
+        pine( -8.8f, 21.5f, 8.2f, Crown::Spruce);
+        if (!youngTrees.empty()) {
+            fir(youngTrees[0], -4.5f, 9.1f, 1.95f, .71f);
+            fir(youngTrees[1],  5.2f, 7.2f, 1.43f, 3.2f);
+        }
+        pine(-6.9f, 13.2f, 1.6f, Crown::Sapling);
+        pine( 7.7f, 12.6f, 2.5f, Crown::Sapling);
+        if (surface.size) {
+            constexpr float spacing = 1.84f;
+            for (float z0 = 79.f; z0 < 217.f; z0 += spacing) {
+                for (float x0 = -159.f; x0 < 159.f; x0 += spacing) {
+                    float x = x0 + unit(scatter) * spacing, z = z0 + unit(scatter) * spacing;
+                    float cover = surface.forestCover(x, z);
+                    if (unit(scatter) > cover * smooth(79.f, 111.f, z) * (1.f - smooth(202.f, 217.f, z))) continue;
+                    float y = groundHeight(x, z);
+                    if (y > 42.f) continue;
+                    float height = (.52f + 1.38f * unit(scatter)) * (.76f + .36f * cover);
+                    float spread = .142f + .19f * unit(scatter);
+                    distantConifer(x, y, z, height, spread, unit(scatter), unit(scatter) * 2.f * pi);
+                }
+            }
+        }
     }
 };
+}
+
+void loadMountainElevation(const std::filesystem::path& path) {
+    std::ifstream file(path, std::ios::binary);
+    std::string magic;
+    unsigned width = 0, depth = 0, range = 0;
+    file >> magic >> width >> depth >> range;
+    if (!file || magic != "P5" || width < 2 || depth < 2 || width > 4096 || depth > 4096 ||
+        range != 65535 || file.get() != '\n')
+        throw std::runtime_error("Invalid mountain height map");
+    std::vector<unsigned char> pixels(size_t(width) * depth * 2);
+    if (!file.read(reinterpret_cast<char*>(pixels.data()), std::streamsize(pixels.size())))
+        throw std::runtime_error("Incomplete mountain height map");
+    mountainWidth = width;
+    mountainDepth = depth;
+    mountainHeights.resize(pixels.size() / 2);
+    for (size_t i = 0; i < mountainHeights.size(); ++i) {
+        unsigned sample = (unsigned(pixels[2 * i]) << 8) | pixels[2 * i + 1];
+        mountainHeights[i] = float(sample) * (mountainElevationRange / 65535.f);
+    }
+}
+
+float meadowCover(float x, float z) {
+    float radius = hypotf(x, z);
+    float mosaic = .57f * fbm(x * .19f - 2.4f, z * .19f + 1.8f)
+                 + .30f * noise(x * .59f + .41f, z * .59f - 5.3f)
+                 + .13f * noise(x * 1.9f - 6.4f, z * 1.9f + .3f);
+    float cover = smooth(.29f, .69f, mosaic) * smooth(1.29f, 2.65f, radius);
+    // A broken track bends around the hearth and fades into the standing grass.
+    float trackX = 1.25f - .21f * z + .24f * sinf(z * .69f);
+    float track = (1.f - smooth(.23f, .96f, fabsf(x - trackX))) * smooth(-8.5f, -3.2f, z)
+                * (1.f - smooth(-1.5f, .2f, z));
+    cover *= 1.f - .94f * track;
+    if (radius < 4.3f) {
+        for (const auto& basin : rainBasins)
+            cover *= smooth(.71f, 1.23f, basinDistance(basin, x, z));
+    }
+    return cover;
+}
+
+float MountainSurface::forestCover(float x, float z) const {
+    if (!size) return 0.f;
+    auto texel = [this](float coord) {
+        float index = (.5f + coord / (2.f * mountainHalfSpan)) * size - .5f;
+        return std::clamp(index, 0.f, float(size - 1));
+    };
+    float u = texel(x), v = texel(z);
+    int i = std::min(size - 2, int(u)), j = std::min(size - 2, int(v));
+    auto opacity = [this](int col, int row) { return bgra[4 * (size_t(row) * size + col) + 3] / 255.f; };
+    float a = u - i, b = v - j;
+    return (opacity(i, j) * (1.f - a) + opacity(i + 1, j) * a) * (1.f - b) +
+           (opacity(i, j + 1) * (1.f - a) + opacity(i + 1, j + 1) * a) * b;
 }
 
 float groundHeight(float x, float z) {
@@ -524,53 +1039,83 @@ float groundHeight(float x, float z) {
     float pitBowl   = -.035f * smooth(.82f, .25f, r);
     float ground    = (fbm(x * .11f, z * .11f) - .48f) * .62f * smooth(1.6f, 8.5f, r)
                     + (noise(x * .34f, z * .34f) - .5f) * .12f * smooth(1.5f, 5.f, r);
+    if (r < 4.4f) {
+        for (const auto& basin : rainBasins) {
+            float d = basinDistance(basin, x, z);
+            if (d >= 1.24f) continue;
+            float shape = d + .19f * (noise(x * 3.8f, z * 3.8f) - .5f);
+            float sediment = rainWaterLevel - .078f + .146f * smooth(.20f, 1.02f, shape);
+            ground += (sediment - pitCollar - pitBowl - ground) * (1.f - smooth(.88f, 1.24f, d));
+        }
+    }
 
     float angle = atan2f(x, z);
     float dist = r + 18.f * (fbm(x * .031f, z * .031f) - .5f);
 
     // Mid-distance forested foothills
     float hills = smooth(14.f, 52.f, r) * (4.2f * fbm(x * .042f, z * .042f) + 1.15f * sinf(x * .068f + .5f));
+    float blend = mountainBlend(x, z);
+    if (blend >= 1.f) return pitCollar + pitBowl + ground + measuredMountainHeight(x, z);
 
     // Sharp jagged Alpine mountain ranges via ridged multifractal
-    float rMid = 96.f + 13.f * sinf(3.f * angle + .55f) + 7.f * cosf(6.f * angle);
-    float rFar = 158.f + 20.f * cosf(3.f * angle + .25f);
-    float bandMid = std::max(0.f, 1.f - fabsf(dist - rMid) / 42.f);
-    float bandFar = std::max(0.f, 1.f - fabsf(dist - rFar) / 58.f);
+    float rMid = 96.f + 10.f * sinf(3.f * angle + .55f) + 4.5f * cosf(6.f * angle);
+    float rFar = 158.f + 15.f * cosf(3.f * angle + .25f);
+    float midBand = std::clamp(1.f - fabsf(dist - rMid) / 44.f, 0.f, 1.f);
+    float farBand = std::clamp(1.f - fabsf(dist - rFar) / 62.f, 0.f, 1.f);
+    // A smooth band edge avoids a visible circular shelf where the mountain
+    // field starts and gives the foothills a more natural roll into the peaks.
+    float bandMid = midBand * midBand * (3.f - 2.f * midBand);
+    float bandFar = farBand * farBand * (3.f - 2.f * farBand);
 
-    float alpineRidge = ridgedFbm(x * .026f + 1.7f, z * .026f - 2.3f);
-    float crags       = ridgedFbm(x * .068f - 4.1f, z * .068f + 3.2f);
-    float broad       = fbm(x * .019f + 3.f, z * .019f);
+    // Keep the large silhouette broad and calm, then add restrained ridges on
+    // top. The previous full-strength ridged fields made isolated needle peaks.
+    float alpineRidge = .58f * ridgedFbm(x * .022f + 1.7f, z * .022f - 2.3f)
+                      + .42f * fbm(x * .012f - 1.1f, z * .012f + 2.7f);
+    float crags       = .38f * ridgedFbm(x * .052f - 4.1f, z * .052f + 3.2f)
+                      + .62f * fbm(x * .028f + 2.2f, z * .028f - 1.7f);
+    float broad       = fbm(x * .016f + 3.f, z * .016f);
 
     // Subtle saddle dip in the valley pass toward the moon (angle ~ +0.34 rad)
     float moonPass = 1.f - .38f * expf(-powf((angle - .35f) / .24f, 2.f));
 
-    float mountain = bandMid * (5.f + 22.f * alpineRidge + 8.f * crags + 7.f * broad)
-                   + bandFar * (13.f + 38.f * alpineRidge + 14.f * crags + 12.f * broad);
+    float mountain = bandMid * (4.f + 15.f * alpineRidge + 5.f * crags + 5.f * broad)
+                   + bandFar * (10.f + 27.f * alpineRidge + 9.f * crags + 8.f * broad);
     mountain *= moonPass;
 
-    // Sculpted jagged Alpine massifs (broad craggy ridges, not conical pyramids)
+    // Rounded overlapping massifs keep the skyline mountainous without the
+    // artificial diamond profile produced by intersecting absolute values.
     auto summit = [&](float cx, float cz, float height, float sx, float sz, float skew) {
         float dx = (x - cx) / sx, dz = (z - cz) / sz;
         float warp = .24f * (fbm(x * .038f, z * .038f) - .5f);
-        float ar = std::max(fabsf(dx + skew * dz + warp), fabsf(dz - .26f * dx - warp));
-        float peak = powf(std::max(0.f, 1.f - ar), .95f);
-        return peak * (height * .76f + 18.f * alpineRidge + 10.f * crags);
+        float qx = dx + skew * dz + warp;
+        float qz = dz - .20f * dx - warp;
+        float radial = sqrtf(qx * qx + qz * qz);
+        float peak = 1.f - smooth(.0f, 1.f, radial);
+        float ridge = .82f + .18f * fbm(x * .045f + cx * .01f, z * .045f + cz * .01f);
+        return peak * (height * (.70f + .30f * ridge) + 10.f * alpineRidge + 5.f * crags);
     };
     mountain = std::max(mountain, summit(-58.f, 120.f, 44.f, 54.f, 38.f, .42f));
     mountain = std::max(mountain, summit(-24.f, 136.f, 35.f, 38.f, 36.f, -.28f));
     mountain = std::max(mountain, summit( 64.f, 128.f, 42.f, 50.f, 40.f, -.35f));
     mountain = std::max(mountain, summit( 96.f, 118.f, 45.f, 54.f, 38.f, .30f));
 
-    return pitCollar + pitBowl + ground + hills + mountain;
+    float height = hills + mountain;
+    if (blend > 0.f) height += (measuredMountainHeight(x, z) - height) * blend;
+    return pitCollar + pitBowl + ground + height;
 }
 
-std::vector<Vertex> makeLandscape(size_t& shadowVertices) {
+std::vector<Vertex> makeLandscape(size_t& shadowVertices, const std::filesystem::path& scannedRocks,
+                                  const std::filesystem::path& saplings, const std::filesystem::path& matureFirs,
+                                  const MountainSurface& surface,
+                                  std::vector<TreeWindRange>& trees) {
     Builder b;
     b.v.reserve(4600000);
     b.terrain();
-    b.hearth();
+    b.hearth(loadScannedRocks(scannedRocks));
     shadowVertices = b.v.size();
     b.meadow();
-    b.forest();
+    b.wildflowers();
+    b.forest(loadFirs(saplings), loadFirs(matureFirs), surface);
+    trees = std::move(b.trees);
     return std::move(b.v);
 }

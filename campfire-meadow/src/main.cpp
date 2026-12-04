@@ -1,6 +1,8 @@
 #include "shader.h"
 #include "landscape.h"
 #include "fluid_sim.h"
+#include "fire_cache.h"
+#include "weather_hud.h"
 #include "png_writer.h"
 #include <GLFW/glfw3.h>
 #include <filesystem>
@@ -10,6 +12,8 @@
 #include <stdexcept>
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 
 extern "C" {
 __declspec(dllexport) DWORD NvOptimusEnablement = 1;
@@ -18,7 +22,12 @@ __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
 
 namespace fs = std::filesystem;
 constexpr GLenum cubeMap = 0x8513, cubePositiveX = 0x8515, depth24 = 0x81A6;
+constexpr GLenum colorAttachment2 = 0x8CE2;
+constexpr GLenum imageArray = 0x8C1A;
+constexpr GLenum clipDistance0 = 0x3000;
+constexpr GLenum elementArrayBuffer = 0x8893;
 constexpr float nearZ = .055f, farZ = 285.f, focal = 1.93f;
+constexpr int atmosphereReduction = 3;
 
 struct Camera {
     Vec3 eye{.0f, 1.46f, -6.1f};
@@ -48,27 +57,52 @@ struct State {
     bool paused = false, snap = false, drag = false;
     double prevX = 0, prevY = 0;
     float time = 2.7f;
+    float dayPhase = 0.f, weather = 0.f, fireActivity = 1.f;
+    int activeSlider = -1, focusedSlider = -1;
+    bool mouseDown = false;
 };
 
 void onKey(GLFWwindow* w, int key, int, int action, int) {
-    if (action != GLFW_PRESS) return;
     State& s = *static_cast<State*>(glfwGetWindowUserPointer(w));
+    if (s.focusedSlider >= 0 && (key == GLFW_KEY_LEFT || key == GLFW_KEY_RIGHT) &&
+        (action == GLFW_PRESS || action == GLFW_REPEAT)) {
+        float& value = s.focusedSlider == 0 ? s.dayPhase : s.weather;
+        value = std::clamp(value + (key == GLFW_KEY_RIGHT ? .035f : -.035f), 0.f, 1.f);
+    }
+    if (action != GLFW_PRESS) return;
+    if (key == GLFW_KEY_TAB) s.focusedSlider = (s.focusedSlider + 2) % 3 - 1;
     if (key == GLFW_KEY_ESCAPE) glfwSetWindowShouldClose(w, GL_TRUE);
     if (key == GLFW_KEY_R) s.cam = Camera{};
     if (key == GLFW_KEY_SPACE) s.paused = !s.paused;
     if (key == GLFW_KEY_F12) s.snap = true;
 }
 
-void input(GLFWwindow* w, State& s, float dt) {
-    double x, y;
-    glfwGetCursorPos(w, &x, &y);
-    bool drag = glfwGetMouseButton(w, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS;
-    if (drag && s.drag) {
+void pointerInput(State& s, const WeatherHudLayout& layout, double x, double y, bool drag) {
+    if (drag && !s.mouseDown) {
+        s.activeSlider = layout.SliderAt(x, y);
+        s.focusedSlider = s.activeSlider;
+    }
+    if (drag && s.activeSlider >= 0) {
+        float& value = s.activeSlider == 0 ? s.dayPhase : s.weather;
+        value = layout.ValueAt(x);
+    } else if (drag && s.drag) {
         s.cam.yaw += float(x - s.prevX) * .003f;
         s.cam.pitch = std::clamp(s.cam.pitch + float(s.prevY - y) * .003f, -1.44f, 1.44f);
     }
-    s.prevX = x; s.prevY = y; s.drag = drag;
-    s.cam.yaw += dt * 1.25f * (glfwGetKey(w, GLFW_KEY_RIGHT) - glfwGetKey(w, GLFW_KEY_LEFT));
+    if (!drag) s.activeSlider = -1;
+    s.mouseDown = drag;
+    s.prevX = x; s.prevY = y; s.drag = drag && s.activeSlider < 0;
+}
+
+void input(GLFWwindow* w, State& s, float dt) {
+    double x, y;
+    glfwGetCursorPos(w, &x, &y);
+    int width, height;
+    glfwGetWindowSize(w, &width, &height);
+    pointerInput(s, WeatherHudLayout::ForWindow(width, height), x, y,
+                 glfwGetMouseButton(w, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS);
+    if (s.focusedSlider < 0)
+        s.cam.yaw += dt * 1.25f * (glfwGetKey(w, GLFW_KEY_RIGHT) - glfwGetKey(w, GLFW_KEY_LEFT));
     s.cam.pitch = std::clamp(s.cam.pitch + dt * .82f * (glfwGetKey(w, GLFW_KEY_UP) - glfwGetKey(w, GLFW_KEY_DOWN)), -1.44f, 1.44f);
     float speed = glfwGetKey(w, GLFW_KEY_LEFT_SHIFT) ? 4.5f : 2.15f;
     s.cam.walk(float(glfwGetKey(w, GLFW_KEY_W) - glfwGetKey(w, GLFW_KEY_S)),
@@ -96,39 +130,347 @@ void sampling(GLenum target, GLint minFilter, GLint magFilter, GLint wrap) {
     if (target != GL_TEXTURE_2D) glTexParameteri(target, GL_TEXTURE_WRAP_R, wrap);
 }
 
-GLuint photo(const fs::path& file, int unit, bool srgb = true) {
+std::vector<unsigned char> readPpm(const fs::path& file, int& w, int& h) {
     std::ifstream in(file, std::ios::binary);
     std::string magic;
-    int w = 0, h = 0, max = 0;
+    int max = 0;
     in >> magic >> w >> h >> max;
     in.get();
-    if (magic != "P6" || w <= 0 || h <= 0 || max != 255)
+    if (magic != "P6" || w <= 0 || h <= 0 || w > 8192 || h > 8192 || max != 255)
         throw std::runtime_error("Invalid texture " + file.string());
     std::vector<unsigned char> bytes(size_t(w) * h * 3);
     in.read(reinterpret_cast<char*>(bytes.data()), bytes.size());
     if (!in) throw std::runtime_error("Incomplete texture " + file.string());
+    return bytes;
+}
+
+void filterPhoto(GLenum target) {
+    sampling(target, GL_LINEAR_MIPMAP_LINEAR, GL_LINEAR, GL_REPEAT);
+    // Extension support is checked once; grazing-angle ground textures need it most.
+    if (glfwExtensionSupported("GL_EXT_texture_filter_anisotropic")) {
+        GLfloat maxAnisotropy = 1.f;
+        glGetFloatv(0x84FF, &maxAnisotropy);
+        glTexParameterf(target, 0x84FE, std::min(8.f, maxAnisotropy));
+    }
+    glGenerateMipmap(target);
+}
+
+GLuint uploadPhoto(int unit, int w, int h, GLenum channels, GLint internalFormat, const unsigned char* bytes) {
     GLuint id = texture(unit, GL_TEXTURE_2D);
-    glTexImage2D(GL_TEXTURE_2D, 0, srgb ? 0x8C41 : GL_RGB, w, h, 0, GL_RGB, GL_UNSIGNED_BYTE, bytes.data());
-    sampling(GL_TEXTURE_2D, GL_LINEAR_MIPMAP_LINEAR, GL_LINEAR, GL_REPEAT);
-    glGenerateMipmap(GL_TEXTURE_2D);
+    glTexImage2D(GL_TEXTURE_2D, 0, internalFormat, w, h, 0, channels, GL_UNSIGNED_BYTE, bytes);
+    filterPhoto(GL_TEXTURE_2D);
     return id;
 }
 
-GLuint needles(const fs::path& file) {
+GLuint photo(const fs::path& file, int unit, bool srgb = true) {
+    int w = 0, h = 0;
+    auto bytes = readPpm(file, w, h);
+    return uploadPhoto(unit, w, h, GL_RGB, srgb ? 0x8C41 : GL_RGB, bytes.data());
+}
+
+GLuint meadowTexture(const fs::path& file) {
+    int w = 0, h = 0;
+    auto photo = readPpm(file, w, h);
+    // Store the planting field in alpha. RGB retains the tiled aerial material.
+    constexpr int samples = 512;
+    std::vector<float> cover(samples * samples);
+    for (int y = 0; y < samples; ++y) {
+        for (int x = 0; x < samples; ++x) {
+            float worldX = meadowCoverSpan * ((x + .5f) / samples - .5f);
+            float worldZ = meadowCoverSpan * ((y + .5f) / samples - .5f);
+            cover[size_t(y) * samples + x] = meadowCover(worldX, worldZ);
+        }
+    }
+    std::vector<unsigned char> rgba(size_t(w) * h * 4);
+    auto sampleCoord = [samples](int pixel, int size) {
+        return std::clamp((pixel + .5f) * samples / size - .5f, 0.f, float(samples - 1));
+    };
+    for (int y = 0; y < h; ++y) {
+        float v = sampleCoord(y, h);
+        int row = std::min(samples - 2, int(v));
+        for (int x = 0; x < w; ++x) {
+            float u = sampleCoord(x, w);
+            int column = std::min(samples - 2, int(u));
+            size_t i = size_t(y) * w + x, c = size_t(row) * samples + column;
+            float a = cover[c] + (cover[c + 1] - cover[c]) * (u - column);
+            float b = cover[c + samples] + (cover[c + samples + 1] - cover[c + samples]) * (u - column);
+            std::copy_n(photo.data() + i * 3, 3, rgba.data() + i * 4);
+            rgba[i * 4 + 3] = static_cast<unsigned char>(255.f * (a + (b - a) * (v - row)) + .5f);
+        }
+    }
+    return uploadPhoto(7, w, h, GL_RGBA, 0x8C43, rgba.data());
+}
+
+GLuint rockMaterials(const fs::path& path) {
+    int w = 0, h = 0;
+    auto bytes = readPpm(path, w, h);
+    if (h != 3 * w || w % 4)
+        throw std::runtime_error("Invalid scanned rock material layers");
+    GLuint id = texture(9, imageArray);
+    glTexImage3D(imageArray, 0, GL_RGB8, w, w, 3, 0, GL_RGB, GL_UNSIGNED_BYTE, bytes.data());
+    sampling(imageArray, GL_LINEAR_MIPMAP_LINEAR, GL_LINEAR, GL_CLAMP_TO_EDGE);
+    glGenerateMipmap(imageArray);
+    return id;
+}
+
+struct SkyTextures {
+    GLuint id = 0;
+    std::array<float, 4> azimuth{}, elevation{};
+    bool prefiltered = false;
+};
+
+SkyTextures loadSkyTextures(const fs::path& assets, bool diffuse, int unit) {
+    constexpr GLenum rgb16f = 0x881B, halfFloat = 0x140B;
+    constexpr const char* names[] = {"day", "sunset", "night", "storm"};
+    constexpr int reflectionLevels = 6;
+    SkyTextures sky{texture(unit, imageArray)};
+    sky.prefiltered = diffuse && std::all_of(std::begin(names), std::end(names), [&](const char* name) {
+        return fs::exists(assets / (std::string(name) + "-reflection.hdrtex"));
+    });
+    std::array<std::uint32_t, 2> resolution{};
+    for (int i = 0; i < 4; ++i) {
+        auto path = assets / (std::string(names[i]) + (diffuse ? "-diffuse.hdrtex" : "-sky.hdrtex"));
+        std::ifstream file(path, std::ios::binary);
+        std::array<std::uint32_t, 2> size{};
+        file.read(reinterpret_cast<char*>(size.data()), sizeof(size));
+        file.read(reinterpret_cast<char*>(&sky.azimuth[i]), sizeof(float));
+        file.read(reinterpret_cast<char*>(&sky.elevation[i]), sizeof(float));
+        if (!file || size[0] < 2 || size[0] > 4096 || size[0] != 2 * size[1] ||
+            !std::isfinite(sky.azimuth[i]) || !std::isfinite(sky.elevation[i]) || (i && size != resolution))
+            throw std::runtime_error("Invalid sky texture " + path.string());
+        if (i == 0) {
+            resolution = size;
+            if (sky.prefiltered)
+                glTexStorage3D(imageArray, reflectionLevels, rgb16f, size[0] * 2, size[1] * 2, 8);
+            else
+                glTexStorage3D(imageArray, 1, rgb16f, size[0], size[1], 4);
+        }
+        std::vector<std::uint16_t> pixels(size_t(size[0]) * size[1] * 3);
+        if (!file.read(reinterpret_cast<char*>(pixels.data()), pixels.size() * sizeof(pixels[0])))
+            throw std::runtime_error("Incomplete sky texture " + path.string());
+        glTexSubImage3D(imageArray, sky.prefiltered ? 1 : 0, 0, 0, i, size[0], size[1], 1, GL_RGB, halfFloat, pixels.data());
+        if (sky.prefiltered) {
+            auto reflectionPath = assets / (std::string(names[i]) + "-reflection.hdrtex");
+            std::ifstream reflection(reflectionPath, std::ios::binary);
+            std::array<std::uint32_t, 2> reflectionSize{};
+            std::array<float, 2> angle{};
+            reflection.read(reinterpret_cast<char*>(reflectionSize.data()), sizeof(reflectionSize));
+            reflection.read(reinterpret_cast<char*>(angle.data()), sizeof(angle));
+            if (!reflection || reflectionSize[0] != size[0] * 2 || reflectionSize[1] != size[1] * 2 ||
+                reflectionSize[1] < (1u << (reflectionLevels - 1)) ||
+                angle[0] != sky.azimuth[i] || angle[1] != sky.elevation[i])
+                throw std::runtime_error("Invalid sky reflection " + reflectionPath.string());
+            for (int level = 0; level < reflectionLevels; ++level) {
+                auto w = reflectionSize[0] >> level, h = reflectionSize[1] >> level;
+                pixels.resize(size_t(w) * h * 3);
+                if (!reflection.read(reinterpret_cast<char*>(pixels.data()), pixels.size() * sizeof(pixels[0])))
+                    throw std::runtime_error("Incomplete sky reflection " + reflectionPath.string());
+                glTexSubImage3D(imageArray, level, 0, 0, i + 4, w, h, 1, GL_RGB, halfFloat, pixels.data());
+            }
+        }
+    }
+    sampling(imageArray, sky.prefiltered ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR, GL_LINEAR, GL_CLAMP_TO_EDGE);
+    glTexParameteri(imageArray, GL_TEXTURE_WRAP_S, GL_REPEAT);
+    return sky;
+}
+
+float ramp(float start, float end, float value) {
+    float x = std::clamp((value - start) / (end - start), 0.f, 1.f);
+    return x * x * (3.f - 2.f * x);
+}
+
+struct WeatherLighting {
+    Vec3 weights, angles, direction, direct;
+    float cloud, rain, wet, wind, fireTarget;
+};
+
+WeatherLighting sceneWeather(const State& state, const SkyTextures& sky) {
+    float sunset = ramp(.0f, .5f, state.dayPhase);
+    float night = ramp(.5f, 1.f, state.dayPhase);
+    WeatherLighting lighting{};
+    lighting.weights = {1.f - sunset, sunset * (1.f - night), night};
+    lighting.cloud = ramp(.03f, .50f, state.weather);
+    lighting.rain = ramp(.57f, .96f, state.weather);
+    lighting.wet = ramp(.58f, .91f, state.weather);
+    lighting.wind = 1.f + 4.5f * ramp(.30f, .62f, state.weather) - 1.4f * lighting.rain;
+    lighting.fireTarget = 1.f - ramp(.68f, .89f, state.weather);
+    constexpr float pi = 3.141592654f;
+    const float headings[] = {-2.51f, 1.45f, 1.21f};
+    const Vec3 colors[] = {{3.05f, 2.85f, 2.52f}, {2.75f, 1.55f, .62f}, {.245f, .252f, .267f}};
+    lighting.angles = {sky.azimuth[0] - headings[0], sky.azimuth[1] - headings[1],
+                       sky.azimuth[2] - headings[2]};
+    // Advance the sun downwards in elevation while turning it towards the sunset.
+    float dayAzimuth = headings[0], sunsetAzimuth = headings[1];
+    float azimuthDelta = std::remainder(sunsetAzimuth - dayAzimuth, 2.f * pi);
+    float sunAzimuth = dayAzimuth + azimuthDelta * sunset;
+    float sunAltitude = std::clamp(sky.elevation[0], .05f, pi * .49f) * (1.f - sunset) +
+                        std::clamp(sky.elevation[1], .05f, pi * .49f) * sunset;
+    Vec3 duskDirection{cosf(sunAzimuth) * cosf(sunAltitude), sinf(sunAltitude),
+                       sinf(sunAzimuth) * cosf(sunAltitude)};
+    // A single directional shadow map follows the dominant sun or moon.
+    float moonAltitude = std::clamp(sky.elevation[2], .05f, pi * .49f);
+    Vec3 moonDirection{cosf(headings[2]) * cosf(moonAltitude), sinf(moonAltitude),
+                       sinf(headings[2]) * cosf(moonAltitude)};
+    lighting.direction = Normalize(duskDirection * (1.f - night) + moonDirection * night);
+    float sunStrength = 1.f - ramp(.54f, .87f, state.dayPhase);
+    float moonStrength = ramp(.68f, 1.f, state.dayPhase);
+    lighting.direct = ((colors[0] * (1.f - sunset) + colors[1] * sunset) * sunStrength + colors[2] * moonStrength) *
+                      (1.f - .94f * lighting.cloud) * (1.f - .68f * lighting.rain);
+    return lighting;
+}
+
+void skyUniforms(const Shader& shader, const WeatherLighting& weather) {
+    shader.SetVec3("skyWeights", weather.weights);
+    shader.SetVec3("skyAngles", weather.angles);
+    shader.SetVec2("skyWeather", weather.cloud, weather.rain);
+}
+
+std::vector<unsigned char> readBgraTga(const fs::path& file, int& w, int& height) {
     std::ifstream in(file, std::ios::binary);
     std::array<unsigned char, 18> h{};
     in.read(reinterpret_cast<char*>(h.data()), h.size());
-    int w = h[12] + h[13] * 256, height = h[14] + h[15] * 256;
-    if (!in || h[2] != 2 || h[16] != 32 || w <= 0 || height <= 0)
-        throw std::runtime_error("Invalid branch atlas");
+    w = h[12] + h[13] * 256;
+    height = h[14] + h[15] * 256;
+    if (!in || h[2] != 2 || h[16] != 32 || w <= 0 || height <= 0 || w > 4096 || height > 8192)
+        throw std::runtime_error("Invalid texture " + file.string());
     in.ignore(h[0]);
     std::vector<unsigned char> bytes(size_t(w) * height * 4);
     in.read(reinterpret_cast<char*>(bytes.data()), bytes.size());
-    if (!in) throw std::runtime_error("Incomplete branch atlas");
-    GLuint id = texture(3, GL_TEXTURE_2D);
-    glTexImage2D(GL_TEXTURE_2D, 0, 0x8C43, w, height, 0, 0x80E1, GL_UNSIGNED_BYTE, bytes.data());
-    sampling(GL_TEXTURE_2D, GL_LINEAR_MIPMAP_LINEAR, GL_LINEAR, GL_CLAMP_TO_EDGE);
-    glGenerateMipmap(GL_TEXTURE_2D);
+    if (!in) throw std::runtime_error("Incomplete texture " + file.string());
+    return bytes;
+}
+
+GLuint cliffMaterials(const fs::path& cliff, const MountainSurface& mountain) {
+    int w = 0, h = 0;
+    auto pixels = readPpm(cliff, w, h);
+    if (mountain.size && (mountain.size != w || mountain.size != h))
+        throw std::runtime_error("Teton surface and cliff texture dimensions differ");
+    int layers = mountain.size ? 2 : 1;
+    GLuint id = texture(12, imageArray);
+    glTexImage3D(imageArray, 0, 0x8C43, w, h, layers, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glTexSubImage3D(imageArray, 0, 0, 0, 0, w, h, 1, GL_RGB, GL_UNSIGNED_BYTE, pixels.data());
+    if (mountain.size)
+        glTexSubImage3D(imageArray, 0, 0, 0, 1, w, h, 1, 0x80E1, GL_UNSIGNED_BYTE, mountain.bgra.data());
+    filterPhoto(imageArray);
+    return id;
+}
+
+void uploadBranchMips(std::vector<unsigned char> bytes, int w, int height, int layer, bool cutout = false) {
+    // Preserve needle coverage through the mip chain. Ordinary alpha averaging
+    // erases fine needles and leaves distant trees looking like bare poles.
+    int coveredPixels = 0;
+    for (size_t i = 3; i < bytes.size(); i += 4) coveredPixels += bytes[i] > 66;
+    const float targetCoverage = float(coveredPixels) / float(w * height);
+    auto toLinear = [](float x) { return x <= .04045f ? x / 12.92f : powf((x + .055f) / 1.055f, 2.4f); };
+    auto toSRGB = [](float x) { return x <= .0031308f ? x * 12.92f : 1.055f * powf(x, 1.f / 2.4f) - .055f; };
+    std::vector<float> pixels(bytes.size());
+    for (size_t i = 0; i < pixels.size(); ++i)
+        pixels[i] = i % 4 == 3 ? bytes[i] / 255.f : toLinear(bytes[i] / 255.f);
+    for (int level = 0;; ++level) {
+        float alphaScale = 1.f;
+        if (cutout && level > 0 && w * height >= 16) {
+            float lo = .25f, hi = 8.f;
+            for (int j = 0; j < 12; ++j) {
+                float scale = (lo + hi) * .5f;
+                int covered = 0;
+                for (size_t i = 3; i < pixels.size(); i += 4) covered += pixels[i] * scale > .26f;
+                if (float(covered) / float(w * height) < targetCoverage) lo = scale;
+                else hi = scale;
+            }
+            alphaScale = (lo + hi) * .5f;
+        }
+        bytes.resize(pixels.size());
+        for (size_t i = 0; i < pixels.size(); ++i) {
+            float value = i % 4 == 3 ? pixels[i] * alphaScale : toSRGB(pixels[i]);
+            bytes[i] = static_cast<unsigned char>(std::clamp(value, 0.f, 1.f) * 255.f + .5f);
+        }
+        glTexSubImage3D(imageArray, level, 0, 0, layer, w, height, 1, 0x80E1, GL_UNSIGNED_BYTE, bytes.data());
+        if (w == 1 && height == 1) break;
+        int nw = std::max(1, w / 2), nh = std::max(1, height / 2);
+        std::vector<float> mip(size_t(nw) * nh * 4, 0.f);
+        for (int y = 0; y < nh; ++y) {
+            for (int x = 0; x < nw; ++x) {
+                size_t dst = (size_t(y) * nw + x) * 4;
+                float samples = 0.f, alpha = 0.f, weight = 0.f;
+                for (int sy = y * height / nh; sy < (y + 1) * height / nh; ++sy) {
+                    for (int sx = x * w / nw; sx < (x + 1) * w / nw; ++sx) {
+                        size_t src = (size_t(sy) * w + sx) * 4;
+                        float a = pixels[src + 3];
+                        float colorWeight = cutout ? a : 1.f;
+                        for (int c = 0; c < 3; ++c) mip[dst + c] += pixels[src + c] * colorWeight;
+                        alpha += a;
+                        weight += colorWeight;
+                        samples += 1.f;
+                    }
+                }
+                for (int c = 0; c < 3; ++c) mip[dst + c] /= std::max(weight, .0001f);
+                mip[dst + 3] = alpha / samples;
+            }
+        }
+        pixels = std::move(mip);
+        w = nw; height = nh;
+    }
+}
+
+std::vector<unsigned char> resizeBranchTexture(std::vector<unsigned char> source, int sw, int sh, int w, int h) {
+    if (sw == w && sh == h) return source;
+    std::vector<unsigned char> pixels(size_t(w) * h * 4);
+    for (int y = 0; y < h; ++y) {
+        float v = std::clamp((y + .5f) * sh / h - .5f, 0.f, float(sh - 1));
+        int j = std::min(sh - 2, int(v));
+        for (int x = 0; x < w; ++x) {
+            float u = std::clamp((x + .5f) * sw / w - .5f, 0.f, float(sw - 1));
+            int i = std::min(sw - 2, int(u));
+            size_t from = (size_t(j) * sw + i) * 4, to = (size_t(y) * w + x) * 4;
+            for (int c = 0; c < 4; ++c) {
+                size_t a = from + c, b = a + size_t(sw) * 4;
+                float row0 = source[a] + (source[a + 4] - source[a]) * (u - i);
+                float row1 = source[b] + (source[b + 4] - source[b]) * (u - i);
+                pixels[to + c] = static_cast<unsigned char>(row0 + (row1 - row0) * (v - j) + .5f);
+            }
+        }
+    }
+    return pixels;
+}
+
+GLuint needles(const fs::path& source, const fs::path& saplingMaterials, const fs::path& matureMaterials) {
+    int originalW, originalH;
+    auto branches = readBgraTga(source, originalW, originalH);
+    if (originalW < 2 || originalH < 2) throw std::runtime_error("Invalid branch dimensions");
+    constexpr int matureLayers = 12;
+    int w = originalW, h = originalH;
+    std::vector<unsigned char> mature;
+    if (!matureMaterials.empty()) {
+        int atlasH;
+        mature = readBgraTga(matureMaterials, w, atlasH);
+        if (atlasH != w * matureLayers) throw std::runtime_error("Invalid mature fir atlas dimensions");
+        h = w;
+    }
+    GLuint id = texture(3, imageArray);
+    sampling(imageArray, GL_LINEAR_MIPMAP_LINEAR, GL_LINEAR, GL_CLAMP_TO_EDGE);
+    int mipCount = 1;
+    for (int size = std::max(w, h); size > 1; size /= 2) ++mipCount;
+    int layers = !mature.empty() ? 3 + matureLayers : (saplingMaterials.empty() ? 1 : 3);
+    glTexStorage3D(imageArray, mipCount, 0x8C43, w, h, layers);
+    uploadBranchMips(resizeBranchTexture(std::move(branches), originalW, originalH, w, h), w, h, 0, true);
+    if (!saplingMaterials.empty()) {
+        int treeW, treeH;
+        auto tree = readBgraTga(saplingMaterials, treeW, treeH);
+        if (treeW != originalW || treeH != originalH * 2) throw std::runtime_error("Invalid fir sapling atlas dimensions");
+        size_t layerSize = size_t(originalW) * originalH * 4;
+        for (int layer = 0; layer < 2; ++layer) {
+            auto begin = tree.begin() + layer * layerSize;
+            auto slice = std::vector<unsigned char>(begin, begin + layerSize);
+            uploadBranchMips(resizeBranchTexture(std::move(slice), originalW, originalH, w, h), w, h, layer + 1);
+        }
+    }
+    if (!mature.empty()) {
+        size_t layerSize = size_t(w) * h * 4;
+        for (int layer = 0; layer < matureLayers; ++layer) {
+            auto begin = mature.begin() + layer * layerSize;
+            uploadBranchMips(std::vector<unsigned char>(begin, begin + layerSize), w, h, 3 + layer, layer == 2);
+        }
+    }
     return id;
 }
 
@@ -137,13 +479,44 @@ void checkFbo() {
         throw std::runtime_error("Framebuffer incomplete");
 }
 
+struct ColorTarget {
+    GLuint fbo = 0, color = 0;
+    int width = 0, height = 0;
+
+    void resize(int w, int h, GLint filtering) {
+        if (w == width && h == height) return;
+        if (!fbo) {
+            glGenFramebuffers(1, &fbo);
+            glGenTextures(1, &color);
+        }
+        width = w;
+        height = h;
+        bindTexture(0, GL_TEXTURE_2D, color);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, w, h, 0, GL_RGBA, GL_FLOAT, nullptr);
+        sampling(GL_TEXTURE_2D, filtering, filtering, GL_CLAMP_TO_EDGE);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color, 0);
+        checkFbo();
+    }
+
+    ~ColorTarget() {
+        glDeleteFramebuffers(1, &fbo);
+        glDeleteTextures(1, &color);
+    }
+};
+
 // 4x MSAA HDR geometry target + resolved scene/depth + 5-level Jimenez Physical Bloom Pyramid
 struct Targets {
     static constexpr int kBloomMips = 5;
     static constexpr int kSamples = 4;
 
     GLuint msaaFbo = 0, msaaColor = 0, msaaDepth = 0;
+    GLuint msaaLighting[2]{}, lighting[2]{};
     GLuint fbo[2]{}, color[2]{}, depth = 0;
+    GLuint aoFbo = 0, aoTex = 0, litFbo = 0, litColor = 0;
+    GLuint reflectionFbo = 0, reflectionColor = 0, reflectionDepth = 0;
+    ColorTarget air, reflectedAir, litReflection;
+    int reflectionWidth = 0, reflectionHeight = 0;
     GLuint bloomFbo[kBloomMips]{}, bloomTex[kBloomMips]{};
     GLuint bloomUpFbo[kBloomMips - 1]{}, bloomUpTex[kBloomMips - 1]{};
     int mipW[kBloomMips]{}, mipH[kBloomMips]{};
@@ -155,9 +528,15 @@ struct Targets {
             glGenFramebuffers(1, &msaaFbo);
             glGenTextures(1, &msaaColor);
             glGenTextures(1, &msaaDepth);
+            glGenTextures(2, msaaLighting);
+            glGenTextures(2, lighting);
             glGenFramebuffers(2, fbo);
             glGenTextures(2, color);
             glGenTextures(1, &depth);
+            glGenFramebuffers(1, &aoFbo);
+            glGenTextures(1, &aoTex);
+            glGenFramebuffers(1, &litFbo);
+            glGenTextures(1, &litColor);
             glGenFramebuffers(kBloomMips, bloomFbo);
             glGenTextures(kBloomMips, bloomTex);
             glGenFramebuffers(kBloomMips - 1, bloomUpFbo);
@@ -173,6 +552,13 @@ struct Targets {
         glBindFramebuffer(GL_FRAMEBUFFER, msaaFbo);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D_MULTISAMPLE, msaaColor, 0);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D_MULTISAMPLE, msaaDepth, 0);
+        constexpr GLenum attachments[] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1, colorAttachment2};
+        for (int i = 0; i < 2; ++i) {
+            glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, msaaLighting[i]);
+            glTexImage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, kSamples, GL_RGBA16F, w, h, GL_TRUE);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, attachments[i + 1], GL_TEXTURE_2D_MULTISAMPLE, msaaLighting[i], 0);
+        }
+        glDrawBuffers(3, attachments);
         checkFbo();
 
         // Resolved HDR scene color, post-volumetric HDR color & resolved depth
@@ -188,6 +574,31 @@ struct Targets {
             if (i == 0) glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, depth, 0);
             checkFbo();
         }
+
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo[0]);
+        for (int i = 0; i < 2; ++i) {
+            bindTexture(0, GL_TEXTURE_2D, lighting[i]);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, w, h, 0, GL_RGBA, GL_FLOAT, nullptr);
+            sampling(GL_TEXTURE_2D, GL_NEAREST, GL_NEAREST, GL_CLAMP_TO_EDGE);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, attachments[i + 1], GL_TEXTURE_2D, lighting[i], 0);
+        }
+        checkFbo();
+
+        bindTexture(0, GL_TEXTURE_2D, aoTex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RG16F, (w + 1) / 2, (h + 1) / 2, 0, GL_RG, GL_FLOAT, nullptr);
+        sampling(GL_TEXTURE_2D, GL_NEAREST, GL_NEAREST, GL_CLAMP_TO_EDGE);
+        glBindFramebuffer(GL_FRAMEBUFFER, aoFbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, aoTex, 0);
+        checkFbo();
+
+        bindTexture(0, GL_TEXTURE_2D, litColor);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, w, h, 0, GL_RGBA, GL_FLOAT, nullptr);
+        sampling(GL_TEXTURE_2D, GL_LINEAR, GL_LINEAR, GL_CLAMP_TO_EDGE);
+        glBindFramebuffer(GL_FRAMEBUFFER, litFbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, litColor, 0);
+        checkFbo();
+        air.resize((w + atmosphereReduction - 1) / atmosphereReduction,
+                   (h + atmosphereReduction - 1) / atmosphereReduction, GL_NEAREST);
 
         // 5-level physical bloom pyramid
         int bw = w, bh = h;
@@ -213,13 +624,50 @@ struct Targets {
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
     }
 
+    void bindReflection(int w, int h) {
+        glViewport(0, 0, w, h);
+        if (reflectionWidth == w && reflectionHeight == h) {
+            glBindFramebuffer(GL_FRAMEBUFFER, reflectionFbo);
+            return;
+        }
+        reflectionWidth = w;
+        reflectionHeight = h;
+        reflectedAir.resize((w + atmosphereReduction - 1) / atmosphereReduction,
+                            (h + atmosphereReduction - 1) / atmosphereReduction, GL_NEAREST);
+        litReflection.resize(w, h, GL_LINEAR);
+        if (!reflectionFbo) {
+            glGenFramebuffers(1, &reflectionFbo);
+            glGenTextures(1, &reflectionColor);
+            glGenTextures(1, &reflectionDepth);
+        }
+        glBindFramebuffer(GL_FRAMEBUFFER, reflectionFbo);
+        bindTexture(0, GL_TEXTURE_2D, reflectionColor);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, w, h, 0, GL_RGBA, GL_FLOAT, nullptr);
+        sampling(GL_TEXTURE_2D, GL_LINEAR, GL_LINEAR, GL_CLAMP_TO_EDGE);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, reflectionColor, 0);
+        bindTexture(0, GL_TEXTURE_2D, reflectionDepth);
+        glTexImage2D(GL_TEXTURE_2D, 0, depth24, w, h, 0, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, nullptr);
+        sampling(GL_TEXTURE_2D, GL_NEAREST, GL_NEAREST, GL_CLAMP_TO_EDGE);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, reflectionDepth, 0);
+        checkFbo();
+    }
+
     ~Targets() {
         glDeleteFramebuffers(1, &msaaFbo);
         glDeleteTextures(1, &msaaColor);
         glDeleteTextures(1, &msaaDepth);
+        glDeleteTextures(2, msaaLighting);
+        glDeleteTextures(2, lighting);
         glDeleteFramebuffers(2, fbo);
         glDeleteTextures(2, color);
         glDeleteTextures(1, &depth);
+        glDeleteFramebuffers(1, &aoFbo);
+        glDeleteTextures(1, &aoTex);
+        glDeleteFramebuffers(1, &litFbo);
+        glDeleteTextures(1, &litColor);
+        glDeleteFramebuffers(1, &reflectionFbo);
+        glDeleteTextures(1, &reflectionColor);
+        glDeleteTextures(1, &reflectionDepth);
         glDeleteFramebuffers(kBloomMips, bloomFbo);
         glDeleteTextures(kBloomMips, bloomTex);
         glDeleteFramebuffers(kBloomMips - 1, bloomUpFbo);
@@ -227,14 +675,19 @@ struct Targets {
     }
 };
 
-void cameraUniforms(Shader& s, const State& state, int w, int h, Vec3 moon) {
+void cameraUniforms(Shader& s, const State& state, int w, int h, Vec3 moon, bool reflection = false) {
     s.Use();
-    auto& c = state.cam;
-    auto f = c.front(), r = c.right();
-    s.SetVec3("eye", c.eye);
+    const auto& c = state.cam;
+    Vec3 eye = c.eye, f = c.front(), r = c.right(), up = Cross(f, r);
+    if (reflection) {
+        eye.y = 2.f * rainWaterLevel - eye.y;
+        f.y = -f.y;
+        up.y = -up.y;
+    }
+    s.SetVec3("eye", eye);
     s.SetVec3("frontAxis", f);
     s.SetVec3("rightAxis", r);
-    s.SetVec3("upAxis", Cross(f, r));
+    s.SetVec3("upAxis", up);
     s.SetVec2("projection", focal * float(h) / w, focal);
     s.SetVec2("clipRange", nearZ, farZ);
     s.SetVec2("resolution", float(w), float(h));
@@ -242,12 +695,75 @@ void cameraUniforms(Shader& s, const State& state, int w, int h, Vec3 moon) {
     s.SetFloat("clockTime", state.time);
 }
 
+// The mirror only needs pixels visible through the three water surfaces.
+std::array<int, 4> reflectionBounds(const Camera& cam, int w, int h, float aspect, float wetness) {
+    if (wetness <= .26f || cam.eye.y <= rainWaterLevel) return {};
+    Vec3 forward = cam.front(), right = cam.right(), up = Cross(forward, right);
+    float left = 1.f, rightEdge = -1.f, bottom = 1.f, top = -1.f;
+    for (const auto& basin : rainBasins) {
+        float c = cosf(basin.angle), s = sinf(basin.angle);
+        float x0 = 2.f, y0 = 2.f, x1 = -2.f, y1 = -2.f;
+        int ahead = 0;
+        for (float x : {-basin.width, basin.width}) {
+            for (float z : {-basin.depth, basin.depth}) {
+                Vec3 p{basin.x + c * x - s * z, rainWaterLevel, basin.z + s * x + c * z};
+                p = p - cam.eye;
+                float depth = Dot(p, forward);
+                if (depth <= nearZ) continue;
+                ++ahead;
+                float u = Dot(p, right) * focal * aspect / depth, v = Dot(p, up) * focal / depth;
+                x0 = std::min(x0, u); x1 = std::max(x1, u);
+                y0 = std::min(y0, v); y1 = std::max(y1, v);
+            }
+        }
+        if (!ahead) continue;
+        if (ahead != 4) return {0, 0, w, h};
+        if (x0 > 1.f || x1 < -1.f || y0 > 1.f || y1 < -1.f) continue;
+        left = std::min(left, x0); rightEdge = std::max(rightEdge, x1);
+        bottom = std::min(bottom, y0); top = std::max(top, y1);
+    }
+    if (rightEdge <= left || top <= bottom) return {};
+    // Extra pixels cover ripple offsets and bilinear filter taps near the edge.
+    int margin = 4 + int(std::max(w, h) * .011f);
+    auto pixel = [](float ndc, int size) { return int((std::clamp(ndc, -1.f, 1.f) * .5f + .5f) * size); };
+    int x0 = std::max(0, pixel(left, w) - margin), x1 = std::min(w, pixel(rightEdge, w) + margin);
+    int y0 = std::max(0, pixel(bottom, h) - margin), y1 = std::min(h, pixel(top, h) + margin);
+    return {x0, y0, x1 - x0, y1 - y0};
+}
+
+std::vector<std::uint32_t> indexLandscape(std::vector<Vertex>& vertices, std::vector<float>& treeIds) {
+    static_assert(sizeof(Vertex) == 10 * sizeof(std::uint32_t));
+    std::array<std::uint32_t, 4096> recent{};
+    std::vector<std::uint32_t> indices(vertices.size());
+    std::uint32_t unique = 0;
+    // Most shared corners recur within a few triangles. A bounded cache is
+    // sufficient and leaves the original order and every vertex attribute intact.
+    for (size_t i = 0; i < vertices.size(); ++i) {
+        std::array<std::uint32_t, 10> words;
+        std::memcpy(words.data(), &vertices[i], sizeof(Vertex));
+        std::uint32_t hash = 2166136261u;
+        for (auto word : words) hash = (hash ^ word) * 16777619u;
+        hash ^= hash >> 16;
+        auto& candidate = recent[hash & (recent.size() - 1)];
+        if (candidate >= unique || treeIds[candidate] != treeIds[i] ||
+            std::memcmp(&vertices[candidate], &vertices[i], sizeof(Vertex)) != 0) {
+            candidate = unique++;
+            vertices[candidate] = vertices[i];
+            treeIds[candidate] = treeIds[i];
+        }
+        indices[i] = candidate;
+    }
+    vertices.resize(unique);
+    treeIds.resize(unique);
+    return indices;
+}
+
 // High-resolution 2048x2048 6-face fire shadow cubemap
-GLuint shadowCube(Shader& shader, GLuint vao, int count) {
+GLuint shadowCube(Shader& shader, GLuint vao, int count, float time) {
     constexpr int kShadowRes = 2048;
     GLuint id = texture(8, cubeMap), fbo;
     glGenFramebuffers(1, &fbo);
-    sampling(cubeMap, GL_LINEAR, GL_LINEAR, GL_CLAMP_TO_EDGE);
+    sampling(cubeMap, GL_NEAREST, GL_NEAREST, GL_CLAMP_TO_EDGE);
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
     glDrawBuffer(GL_NONE);
     glReadBuffer(GL_NONE);
@@ -257,6 +773,9 @@ GLuint shadowCube(Shader& shader, GLuint vao, int count) {
     shader.SetVec3("eye", 0.f, 1.16f, 0.f);
     shader.SetVec2("clipRange", .09f, 24.f);
     shader.SetVec2("projection", 1.f, 1.f);
+    shader.SetFloat("orthoExtent", 0.f);
+    shader.SetFloat("clockTime", time);
+    shader.SetFloat("windStrength", 1.f);
     glEnable(GL_DEPTH_TEST);
     glBindVertexArray(vao);
     glViewport(0, 0, kShadowRes, kShadowRes);
@@ -269,11 +788,54 @@ GLuint shadowCube(Shader& shader, GLuint vao, int count) {
         shader.SetVec3("frontAxis", front[i]);
         shader.SetVec3("upAxis", ups[i]);
         shader.SetVec3("rightAxis", Cross(front[i], ups[i]));
-        glDrawArrays(GL_TRIANGLES, 0, count);
+        glDrawElements(GL_TRIANGLES, count, GL_UNSIGNED_INT, nullptr);
     }
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glDeleteFramebuffers(1, &fbo);
     return id;
+}
+
+// Two static moon cascades: centimetre detail around the clearing and mountain coverage.
+std::array<GLuint, 2> directionalShadows(Shader& shader, GLuint vao, int count, Vec3 light,
+                                        float time, float wind, std::array<GLuint, 2> maps = {}) {
+    constexpr int sizes[] = {3072, 2048};
+    constexpr float extents[] = {44.f, 185.f};
+    Vec3 forward = light * -1.f;
+    Vec3 right = Normalize(Cross(forward, {0.f, 1.f, 0.f}));
+    GLuint fbo;
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glDrawBuffer(GL_NONE);
+    glReadBuffer(GL_NONE);
+    glBindVertexArray(vao);
+    shader.Use();
+    shader.SetVec3("eye", light * 200.f);
+    shader.SetVec3("frontAxis", forward);
+    shader.SetVec3("rightAxis", right);
+    shader.SetVec3("upAxis", Cross(right, forward));
+    shader.SetVec2("clipRange", .1f, 420.f);
+    shader.SetFloat("clockTime", time);
+    shader.SetFloat("windStrength", wind);
+    glEnable(GL_DEPTH_TEST);
+    glEnable(GL_POLYGON_OFFSET_FILL);
+    glPolygonOffset(1.4f, 2.f);
+    for (int i = 0; i < 2; ++i) {
+        if (!maps[i]) {
+            maps[i] = texture(1 + i, GL_TEXTURE_2D);
+            glTexImage2D(GL_TEXTURE_2D, 0, depth24, sizes[i], sizes[i], 0, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, nullptr);
+            sampling(GL_TEXTURE_2D, GL_NEAREST, GL_NEAREST, GL_CLAMP_TO_EDGE);
+        }
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, maps[i], 0);
+        checkFbo();
+        glViewport(0, 0, sizes[i], sizes[i]);
+        glClear(GL_DEPTH_BUFFER_BIT);
+        shader.SetFloat("orthoExtent", extents[i]);
+        glDrawElements(GL_TRIANGLES, count, GL_UNSIGNED_INT, nullptr);
+    }
+    glDisable(GL_POLYGON_OFFSET_FILL);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(1, &fbo);
+    return maps;
 }
 
 GLuint volume(Shader& s, int unit, GLenum format, int x, int y, int z, bool repeat = false) {
@@ -298,9 +860,11 @@ bool capture(const std::string& name, int w, int h) {
     return WritePNG(name, w, h, bytes.data());
 }
 
-void run(GLFWwindow* window, State& state, const fs::path& base, const std::string& output, bool bench) {
+void run(GLFWwindow* window, State& state, const fs::path& base, const std::string& output,
+         bool bench, bool proceduralFire, bool captureHud) {
     auto shader = [&](const char* name) { return (base / "shaders" / name).string(); };
-    Shader terrain, shadow, sky, fire, sparks, bloomDown, bloomUp, finish, noise, density, light;
+    Shader terrain, shadow, sky, fire, sparks, rain, puddle, obscurance, atmosphere, contact, bloomDown, bloomUp, finish, noise;
+    WeatherHud hud;
     auto graphics = [&](Shader& s, const char* v, const char* f) {
         if (!s.LoadGraphics(shader(v), shader(f))) throw std::runtime_error(f);
     };
@@ -309,16 +873,42 @@ void run(GLFWwindow* window, State& state, const fs::path& base, const std::stri
     graphics(sky,       "sky.vert",    "sky.frag");
     graphics(fire,      "screen.vert", "fire.frag");
     graphics(sparks,    "sparks.vert", "sparks.frag");
+    graphics(rain,      "rain.vert", "rain.frag");
+    graphics(puddle,    "puddle.vert", "puddle.frag");
+    graphics(obscurance, "screen.vert", "obscurance.frag");
+    graphics(atmosphere, "screen.vert", "atmosphere.frag");
+    graphics(contact,   "screen.vert", "contact.frag");
     graphics(bloomDown, "screen.vert", "bloom_down.frag");
     graphics(bloomUp,   "screen.vert", "bloom_up.frag");
     graphics(finish,    "screen.vert", "finish.frag");
+    terrain.Use();
+    terrain.SetFloat("reflectionPlane", rainWaterLevel);
 
-    if (!noise.LoadCompute(shader("noise.comp")) ||
-        !density.LoadCompute(shader("density.comp")) ||
-        !light.LoadCompute(shader("light.comp")))
-        throw std::runtime_error("Could not load cloud shaders");
+    if (!noise.LoadCompute(shader("noise.comp")))
+        throw std::runtime_error("Could not load terrain noise shader");
+    const bool showHud = captureHud || (output.empty() && !bench);
+    if (showHud) hud.Init(shader("screen.vert"), shader("weather_hud.frag"));
 
-    // 3D MacCormack Eulerian Fluid Solver calibrated specifically for our outdoor wood campfire
+    auto skyMaps = loadSkyTextures(base / "assets", false, 3);
+    auto skyLightMaps = loadSkyTextures(base / "assets", true, 10);
+    if (skyMaps.azimuth != skyLightMaps.azimuth || skyMaps.elevation != skyLightMaps.elevation)
+        throw std::runtime_error("Panoramas and irradiance orientations differ");
+    terrain.Use();
+    terrain.SetInt("prefilteredSky", skyLightMaps.prefiltered ? 1 : 0);
+    atmosphere.Use();
+    atmosphere.SetInt("prefilteredSky", skyLightMaps.prefiltered ? 1 : 0);
+    atmosphere.SetFloat("waterLevel", rainWaterLevel);
+    fire.Use();
+    fire.SetInt("prefilteredSky", skyLightMaps.prefiltered ? 1 : 0);
+    contact.Use();
+    contact.SetFloat("waterLevel", rainWaterLevel);
+    WeatherLighting environment = sceneWeather(state, skyMaps);
+    state.fireActivity = environment.fireTarget;
+
+    FireCache fireCache;
+    auto firePath = base / "assets/campfire.volume";
+    if (!proceduralFire && fs::exists(firePath)) fireCache.Open(firePath);
+
     FluidSim fluid;
     fluid.boxMin = {-2.2f, 0.0f, -2.2f};
     fluid.boxMax = { 2.2f, 6.4f,  2.2f};
@@ -336,46 +926,80 @@ void run(GLFWwindow* window, State& state, const fs::path& base, const std::stri
     fluidParams.wind = {0.16f, 0.0f, 0.04f};
     fluidParams.smokeDensity = 1.15f;
     fluidParams.fireEmission = 1.10f;
-    fluidParams.emberCount = 230;
+    fluidParams.emberCount = 125;
     float fluidTime = 0.f;
-    fluid.Warmup(fluidParams, output.empty() ? 105 : 175, fluidTime);
+    const bool cachedFire = fireCache.Available();
+    if (cachedFire) {
+        fluidParams.emberCount = 52;
+        fluidParams.lightBounceIterations = 16;
+        for (int frame = 0; frame < 105; ++frame)
+            fluid.StepEmbers(fluidParams, 1.f / 45.f, float(frame) / 45.f);
+        fluidTime = 2.35f;
+        fireCache.Seek(fluidTime);
+        fluid.UpdateCachedLighting(fluidParams, fireCache, environment.wind, state.fireActivity, state.time);
+    } else {
+        SimParams initial = fluidParams;
+        initial.fireIntensity *= state.fireActivity;
+        initial.fireEmission *= state.fireActivity;
+        fluid.Warmup(initial, output.empty() ? 105 : 175, fluidTime);
+    }
 
-    Vec3 moon = Normalize({.38f, .375f, 1.f});
     GLuint atlas = volume(noise, 0, GL_RG16F, 96, 96, 96, true);
-    density.Use();
-    density.SetVec3("boxMin", -29.f, -4.f, -8.f);
-    density.SetVec3("boxSize", 58.f, 25.f, 62.f);
-    density.SetFloat("weatherTime", 7.f);
-    bindTexture(0, GL_TEXTURE_3D, atlas);
-    GLuint field = volume(density, 1, GL_R16F, 352, 128, 304);
-    Vec3 cloudLight = Normalize({1.62f * moon.x + .50f * moon.z, 1.44f * moon.y - .05f * moon.z, moon.z});
-    light.Use();
-    light.SetVec3("boxSize", 58.f, 25.f, 62.f);
-    light.SetVec3("lightDir", cloudLight);
-    bindTexture(1, GL_TEXTURE_3D, field);
-    GLuint optical = volume(light, 2, GL_RG16F, 176, 64, 152);
 
     GLuint texFloor    = photo(base / "assets/floor.ppm", 5);
     GLuint texBark     = photo(base / "assets/bark.ppm", 6);
-    GLuint texAlpine   = photo(base / "assets/alpine.ppm", 7);
-    GLuint texBranch   = needles(base / "assets/fir-branch.tga");
+    GLuint texAlpine   = meadowTexture(base / "assets/alpine.ppm");
+    terrain.Use();
+    terrain.SetFloat("meadowCoverSpan", meadowCoverSpan);
+    auto saplingMesh = base / "assets/fir-saplings.mesh";
+    auto saplingMaterials = base / "assets/fir-saplings.tga";
+    auto matureMesh = base / "assets/mature-firs.mesh";
+    auto matureMaterials = base / "assets/mature-firs.tga";
+    bool importedSaplings = fs::exists(saplingMesh) && fs::exists(saplingMaterials);
+    bool importedMature = fs::exists(matureMesh) && fs::exists(matureMaterials);
+    GLuint texBranch   = needles(base / "assets/fir-branch.tga", importedSaplings ? saplingMaterials : fs::path{},
+                                 importedMature ? matureMaterials : fs::path{});
     GLuint texPitDiff  = photo(base / "assets/firepit-diff.ppm", 4);
     GLuint texPitNorm  = photo(base / "assets/firepit-nor_gl.ppm", 11, false);
-    GLuint texCliff    = photo(base / "assets/cliff.ppm", 12);
+    auto elevation = base / "assets/teton.pgm";
+    auto classifiedSurface = base / "assets/teton-surface.tga";
+    if (fs::exists(elevation)) loadMountainElevation(elevation);
+    MountainSurface mountain;
+    if (fs::exists(elevation) && fs::exists(classifiedSurface)) {
+        int h = 0;
+        mountain.bgra = readBgraTga(classifiedSurface, mountain.size, h);
+        if (h != mountain.size) throw std::runtime_error("Teton surface texture is not square");
+    }
+    GLuint texCliff    = cliffMaterials(base / "assets/cliff.ppm", mountain);
+    terrain.Use();
+    terrain.SetInt("mappedMountain", mountain.size ? 1 : 0);
+    terrain.SetFloat("mountainMapSpan", mountainHalfSpan * 2.f);
     GLuint texCliffNrm = photo(base / "assets/cliff-normal.ppm", 13, false);
     GLuint texFloorNrm = photo(base / "assets/floor-normal.ppm", 14, false);
-    GLuint photos[] = {texFloor, texBark, texAlpine, texBranch, texPitDiff, texPitNorm, texCliff, texCliffNrm, texFloorNrm};
+    auto scannedRockMesh = base / "assets/moss-rocks.mesh";
+    auto scannedRockMaterial = base / "assets/moss-rocks.ppm";
+    GLuint texRock = 0;
+    if (fs::exists(scannedRockMesh) && fs::exists(scannedRockMaterial))
+        texRock = rockMaterials(scannedRockMaterial);
+    GLuint photos[] = {texFloor, texBark, texAlpine, texBranch, texPitDiff, texPitNorm,
+                       texCliff, texCliffNrm, texFloorNrm, texRock};
 
-    GLuint mesh, buffer, fullscreen;
+    GLuint mesh, buffer, triangleIndices, fullscreen, treeIndices, treeAnchors;
     glGenVertexArrays(1, &mesh);
     glGenVertexArrays(1, &fullscreen);
     glGenBuffers(1, &buffer);
+    glGenBuffers(1, &triangleIndices);
+    glGenBuffers(1, &treeIndices);
+    glGenBuffers(1, &treeAnchors);
     glBindVertexArray(mesh);
     glBindBuffer(GL_ARRAY_BUFFER, buffer);
     size_t shadowCount = 0;
     int total = 0;
     {
-        auto vertices = makeLandscape(shadowCount);
+        std::vector<TreeWindRange> trees;
+        auto vertices = makeLandscape(shadowCount, texRock ? scannedRockMesh : fs::path{},
+                                      importedSaplings ? saplingMesh : fs::path{},
+                                      importedMature ? matureMesh : fs::path{}, mountain, trees);
         static_assert(sizeof(Vertex) == 10 * sizeof(float));
         std::ifstream model(base / "assets/firepit.mesh", std::ios::binary | std::ios::ate);
         auto size = model.tellg();
@@ -388,8 +1012,26 @@ void run(GLFWwindow* window, State& state, const fs::path& base, const std::stri
         for (auto& stone : stones) stone.position.y -= .155f;
         vertices.insert(vertices.begin() + shadowCount, stones.begin(), stones.end());
         shadowCount += stones.size();
-        total = int(vertices.size());
+        std::vector<float> ids(vertices.size());
+        std::vector<std::array<float, 4>> anchors{{{0.f, 0.f, 0.f, 0.f}}};
+        for (const auto& tree : trees) {
+            std::fill(ids.begin() + tree.first + stones.size(), ids.begin() + tree.end + stones.size(),
+                      float(anchors.size()));
+            anchors.push_back({tree.root.x, tree.root.y, tree.root.z, tree.height});
+        }
+        auto triangles = indexLandscape(vertices, ids);
+        total = int(triangles.size());
         glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(vertices.size() * sizeof(Vertex)), vertices.data(), GL_STATIC_DRAW);
+        glBindBuffer(elementArrayBuffer, triangleIndices);
+        glBufferData(elementArrayBuffer, GLsizeiptr(triangles.size() * sizeof(triangles[0])), triangles.data(), GL_STATIC_DRAW);
+        glBindBuffer(GL_ARRAY_BUFFER, treeIndices);
+        glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(ids.size() * sizeof(float)), ids.data(), GL_STATIC_DRAW);
+        glEnableVertexAttribArray(4);
+        glVertexAttribPointer(4, 1, GL_FLOAT, GL_FALSE, sizeof(float), nullptr);
+        glBindBuffer(GL_ARRAY_BUFFER, buffer);
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, treeAnchors);
+        glBufferData(GL_SHADER_STORAGE_BUFFER, GLsizeiptr(anchors.size() * sizeof(anchors[0])), anchors.data(), GL_STATIC_DRAW);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, treeAnchors);
     }
     int widths[] = {3, 3, 2, 2};
     size_t offsets[] = {offsetof(Vertex, position), offsetof(Vertex, normal), offsetof(Vertex, u), offsetof(Vertex, material)};
@@ -397,7 +1039,12 @@ void run(GLFWwindow* window, State& state, const fs::path& base, const std::stri
         glEnableVertexAttribArray(i);
         glVertexAttribPointer(i, widths[i], GL_FLOAT, GL_FALSE, sizeof(Vertex), reinterpret_cast<void*>(offsets[i]));
     }
-    GLuint shadows = shadowCube(shadow, mesh, int(shadowCount));
+    // Alpha-tested boughs and grass cast shadows as well as the hearth geometry.
+    bindTexture(3, imageArray, texBranch);
+    GLuint shadows = shadowCube(shadow, mesh, total, state.time);
+    Vec3 shadowDirection = environment.direction;
+    auto directionalMaps = directionalShadows(shadow, mesh, total, shadowDirection, state.time, environment.wind);
+    double lastShadowUpdate = 0;
     glEnable(GL_MULTISAMPLE);
 
     Targets targets;
@@ -413,69 +1060,224 @@ void run(GLFWwindow* window, State& state, const fs::path& base, const std::stri
         glfwGetFramebufferSize(window, &w, &h);
         if (!w || !h) { glfwWaitEventsTimeout(.1); continue; }
         if (output.empty()) input(window, state, dt);
-        if (!state.paused && output.empty()) {
+        float oldWind = environment.wind;
+        environment = sceneWeather(state, skyMaps);
+        Vec3 moon = environment.direction;
+        float oldFire = state.fireActivity;
+        float rate = environment.fireTarget < oldFire ? 4.3f : 2.0f;
+        state.fireActivity = environment.fireTarget + (oldFire - environment.fireTarget) * expf(-rate * dt);
+        if (fabsf(state.fireActivity - environment.fireTarget) < .002f)
+            state.fireActivity = environment.fireTarget;
+        if (output.empty() && (!state.paused || oldWind != environment.wind || oldFire != state.fireActivity)) {
             float simDt = std::min(dt, 1.f / 42.f);
-            fluidTime += simDt;
-            fluid.Step(fluidParams, simDt, fluidTime);
-            fluid.UpdateLightGrid(fluidParams);
+            SimParams frameParams = fluidParams;
+            frameParams.wind = {.16f * environment.wind, .0f, .075f * environment.wind};
+            frameParams.turbulence = fluidParams.turbulence * (.85f + .15f * environment.wind);
+            if (cachedFire) {
+                if (!state.paused && state.fireActivity > 0.f) {
+                    fluidTime += dt;
+                    fireCache.Seek(fluidTime);
+                    fluid.StepEmbers(frameParams, simDt, fluidTime);
+                }
+                if (state.fireActivity > 0.f || oldFire > 0.f)
+                    fluid.UpdateCachedLighting(fluidParams, fireCache, environment.wind, state.fireActivity, state.time);
+            } else {
+                frameParams.fireIntensity *= state.fireActivity;
+                frameParams.fireEmission *= state.fireActivity;
+                if (!state.paused) {
+                    fluidTime += simDt;
+                    fluid.Step(frameParams, simDt, fluidTime);
+                }
+                fluid.UpdateLighting(frameParams, fluidTime);
+            }
+        }
+        if (now - lastShadowUpdate > .075 && Dot(shadowDirection, moon) < .99991f) {
+            shadowDirection = moon;
+            bindTexture(3, imageArray, texBranch);
+            directionalMaps = directionalShadows(shadow, mesh, total, moon, state.time, environment.wind, directionalMaps);
+            lastShadowUpdate = now;
         }
 
         targets.resize(w, h);
-        glViewport(0, 0, w, h);
+        glEnable(GL_DEPTH_TEST);
+        auto drawTerrain = [&](bool reflection) {
+            glDepthFunc(GL_LESS);
+            glBindVertexArray(mesh);
+            bindTexture(0,  GL_TEXTURE_3D, atlas);
+            bindTexture(1,  GL_TEXTURE_2D, directionalMaps[0]);
+            bindTexture(2,  GL_TEXTURE_2D, directionalMaps[1]);
+            bindTexture(3,  imageArray,    texBranch);
+            bindTexture(4,  GL_TEXTURE_2D, texPitDiff);
+            bindTexture(5,  GL_TEXTURE_2D, texFloor);
+            bindTexture(6,  GL_TEXTURE_2D, texBark);
+            bindTexture(7,  GL_TEXTURE_2D, texAlpine);
+            bindTexture(8,  cubeMap,       shadows);
+            bindTexture(9,  imageArray,    texRock);
+            bindTexture(10, imageArray,    skyLightMaps.id);
+            bindTexture(11, GL_TEXTURE_2D, texPitNorm);
+            bindTexture(12, imageArray, texCliff);
+            bindTexture(13, GL_TEXTURE_2D, texCliffNrm);
+            bindTexture(14, GL_TEXTURE_2D, texFloorNrm);
+            bindTexture(15, GL_TEXTURE_2D, fluid.GetFireLights());
+            cameraUniforms(terrain, state, w, h, moon, reflection);
+            skyUniforms(terrain, environment);
+            terrain.SetVec3("directLight", environment.direct);
+            terrain.SetVec3("shadowDirection", shadowDirection);
+            terrain.SetFloat("windStrength", environment.wind);
+            terrain.SetFloat("hearthGlow", state.fireActivity);
+            terrain.SetFloat("surfaceWetness", environment.wet);
+            glDrawElements(GL_TRIANGLES, total, GL_UNSIGNED_INT, nullptr);
+        };
+        auto drawSky = [&](bool reflection, int viewportW, int viewportH) {
+            glBindVertexArray(fullscreen);
+            glDepthFunc(GL_LEQUAL);
+            glDepthMask(GL_FALSE);
+            bindTexture(3, imageArray, skyMaps.id);
+            cameraUniforms(sky, state, w, h, moon, reflection);
+            sky.SetVec2("resolution", float(viewportW), float(viewportH));
+            skyUniforms(sky, environment);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+            glDepthMask(GL_TRUE);
+        };
+        auto drawAtmosphere = [&](const ColorTarget& target, GLuint depth, bool reflection) {
+            glBindFramebuffer(GL_FRAMEBUFFER, target.fbo);
+            glViewport(0, 0, target.width, target.height);
+            glBindVertexArray(fullscreen);
+            bindTexture(0, GL_TEXTURE_3D, atlas);
+            bindTexture(1, GL_TEXTURE_2D, directionalMaps[0]);
+            bindTexture(2, GL_TEXTURE_2D, directionalMaps[1]);
+            bindTexture(4, imageArray, skyLightMaps.id);
+            bindTexture(10, GL_TEXTURE_2D, depth);
+            cameraUniforms(atmosphere, state, w, h, moon, reflection);
+            skyUniforms(atmosphere, environment);
+            atmosphere.SetVec3("shadowDirection", shadowDirection);
+            atmosphere.SetVec3("directLight", environment.direct);
+            atmosphere.SetVec2("fogResolution", float(target.width), float(target.height));
+            atmosphere.SetFloat("windStrength", environment.wind);
+            atmosphere.SetInt("mirrorView", reflection ? 1 : 0);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+        };
+        auto composeAtmosphere = [&](GLuint scene, GLuint depth, GLuint air, bool reflection, int width, int height) {
+            bindTexture(9, GL_TEXTURE_2D, scene);
+            bindTexture(10, GL_TEXTURE_2D, depth);
+            bindTexture(14, GL_TEXTURE_2D, air);
+            cameraUniforms(contact, state, w, h, moon, reflection);
+            contact.SetVec2("resolution", float(width), float(height));
+            contact.SetInt("mirrorView", reflection ? 1 : 0);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+        };
 
-        // 1. 4x MSAA Geometry Pass (terrain, lush meadow grass, alpine spruce forest, hearth & rocks)
+        int rw = (w + 1) / 2, rh = (h + 1) / 2;
+        auto crop = reflectionBounds(state.cam, rw, rh, float(h) / w, environment.wet);
+        bool visibleWater = crop[2] > 0 && crop[3] > 0;
+        if (visibleWater) {
+            targets.bindReflection(rw, rh);
+            glEnable(GL_SCISSOR_TEST);
+            glScissor(crop[0], crop[1], crop[2], crop[3]);
+            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+            glEnable(clipDistance0);
+            drawTerrain(true);
+            glDisable(clipDistance0);
+            drawSky(true, rw, rh);
+            glDisable(GL_DEPTH_TEST);
+            // March only in the part of the reflected view sampled by the puddles.
+            const auto& air = targets.reflectedAir;
+            int x0 = crop[0] * air.width / rw, y0 = crop[1] * air.height / rh;
+            int x1 = ((crop[0] + crop[2]) * air.width + rw - 1) / rw;
+            int y1 = ((crop[1] + crop[3]) * air.height + rh - 1) / rh;
+            glScissor(x0, y0, x1 - x0, y1 - y0);
+            drawAtmosphere(air, targets.reflectionDepth, true);
+            glBindFramebuffer(GL_FRAMEBUFFER, targets.litReflection.fbo);
+            glViewport(0, 0, rw, rh);
+            glScissor(crop[0], crop[1], crop[2], crop[3]);
+            composeAtmosphere(targets.reflectionColor, targets.reflectionDepth, air.color, true, rw, rh);
+            glDisable(GL_SCISSOR_TEST);
+            glEnable(GL_DEPTH_TEST);
+        }
+
+        glViewport(0, 0, w, h);
         glBindFramebuffer(GL_FRAMEBUFFER, targets.msaaFbo);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-        glEnable(GL_DEPTH_TEST);
-        glDepthFunc(GL_LESS);
-        glBindVertexArray(mesh);
-        bindTexture(0,  GL_TEXTURE_3D, atlas);
-        bindTexture(3,  GL_TEXTURE_2D, texBranch);
-        bindTexture(4,  GL_TEXTURE_2D, texPitDiff);
-        bindTexture(5,  GL_TEXTURE_2D, texFloor);
-        bindTexture(6,  GL_TEXTURE_2D, texBark);
-        bindTexture(7,  GL_TEXTURE_2D, texAlpine);
-        bindTexture(8,  cubeMap,       shadows);
-        bindTexture(11, GL_TEXTURE_2D, texPitNorm);
-        bindTexture(12, GL_TEXTURE_2D, texCliff);
-        bindTexture(13, GL_TEXTURE_2D, texCliffNrm);
-        bindTexture(14, GL_TEXTURE_2D, texFloorNrm);
-        cameraUniforms(terrain, state, w, h, moon);
-        glDrawArrays(GL_TRIANGLES, 0, total);
+        glEnable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+        drawTerrain(false);
+        glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+        drawSky(false, w, h);
 
-        // 2. Moonlit Starry Sky & Volumetric Clouds Pass (into MSAA FBO at far plane)
-        glBindVertexArray(fullscreen);
-        glDepthFunc(GL_LEQUAL);
-        glDepthMask(GL_FALSE);
-        bindTexture(0, GL_TEXTURE_3D, atlas);
-        bindTexture(1, GL_TEXTURE_3D, field);
-        bindTexture(2, GL_TEXTURE_3D, optical);
-        cameraUniforms(sky, state, w, h, moon);
-        glDrawArrays(GL_TRIANGLES, 0, 3);
-        glDepthMask(GL_TRUE);
+        if (visibleWater) {
+            glDepthFunc(GL_LESS);
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            bindTexture(0, GL_TEXTURE_2D, targets.litReflection.color);
+            cameraUniforms(puddle, state, w, h, moon);
+            puddle.SetFloat("wetness", environment.wet);
+            puddle.SetFloat("rain", environment.rain);
+            for (const auto& basin : rainBasins) {
+                puddle.SetVec3("basinCenter", basin.x, rainWaterLevel, basin.z);
+                puddle.SetVec2("basinSize", basin.width, basin.depth);
+                puddle.SetVec2("basinAxis", cosf(basin.angle), sinf(basin.angle));
+                glDrawArrays(GL_TRIANGLES, 0, 6);
+            }
+            glDisable(GL_BLEND);
+        }
 
         // 3. Resolve 4x MSAA Color & Depth into fbo[0]
         glBindFramebuffer(GL_READ_FRAMEBUFFER, targets.msaaFbo);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, targets.fbo[0]);
+        glReadBuffer(GL_COLOR_ATTACHMENT0);
+        glDrawBuffer(GL_COLOR_ATTACHMENT0);
         glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+        for (int i = 0; i < 2; ++i) {
+            glReadBuffer(GL_COLOR_ATTACHMENT1 + i);
+            glDrawBuffer(GL_COLOR_ATTACHMENT1 + i);
+            glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        }
+        glReadBuffer(GL_COLOR_ATTACHMENT0);
+        glDrawBuffer(GL_COLOR_ATTACHMENT0);
+
+        // Ambient obscurance is evaluated at half resolution, then depth-aware filtered.
+        // Separate lighting buffers keep contact shadows off emission and AO off direct light.
+        glDisable(GL_DEPTH_TEST);
+        drawAtmosphere(targets.air, targets.depth, false);
+        glBindFramebuffer(GL_FRAMEBUFFER, targets.aoFbo);
+        glViewport(0, 0, (w + 1) / 2, (h + 1) / 2);
+        bindTexture(10, GL_TEXTURE_2D, targets.depth);
+        cameraUniforms(obscurance, state, w, h, moon);
+        obscurance.SetVec2("aoResolution", float((w + 1) / 2), float((h + 1) / 2));
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+
+        glBindFramebuffer(GL_FRAMEBUFFER, targets.litFbo);
+        glViewport(0, 0, w, h);
+        bindTexture(11, GL_TEXTURE_2D, targets.lighting[0]);
+        bindTexture(12, GL_TEXTURE_2D, targets.lighting[1]);
+        bindTexture(13, GL_TEXTURE_2D, targets.aoTex);
+        bindTexture(15, GL_TEXTURE_2D, fluid.GetFireLights());
+        composeAtmosphere(targets.color[0], targets.depth, targets.air.color, false, w, h);
 
         // 4. Volumetric Fire, 3D Fluid Woodsmoke & Shadowed Firelight Air Scatter Pass
         glDisable(GL_DEPTH_TEST);
         glBindFramebuffer(GL_FRAMEBUFFER, targets.fbo[1]);
-        bindTexture(0,  GL_TEXTURE_3D, atlas);
+        bindTexture(0,  GL_TEXTURE_2D, directionalMaps[0]);
         bindTexture(1,  GL_TEXTURE_3D, fluid.GetFieldTex());
         bindTexture(2,  GL_TEXTURE_3D, fluid.GetLightTex());
+        bindTexture(3,  GL_TEXTURE_3D, fluid.GetFlameTex());
+        bindTexture(4, imageArray,    skyLightMaps.id);
         bindTexture(5,  GL_TEXTURE_3D, fluid.noise3D);
-        bindTexture(6,  GL_TEXTURE_3D, fluid.detail3D);
-        bindTexture(7,  GL_TEXTURE_3D, fluid.curl3D);
         bindTexture(8,  cubeMap,       shadows);
-        bindTexture(9,  GL_TEXTURE_2D, targets.color[0]);
+        bindTexture(9,  GL_TEXTURE_2D, targets.litColor);
         bindTexture(10, GL_TEXTURE_2D, targets.depth);
+        bindTexture(15, GL_TEXTURE_2D, fluid.GetFireLights());
         cameraUniforms(fire, state, w, h, moon);
+        skyUniforms(fire, environment);
+        fire.SetVec3("shadowDirection", shadowDirection);
+        fire.SetVec3("directLight", environment.direct);
         fire.SetVec3("fluidMin", fluid.boxMin);
         fire.SetVec3("fluidMax", fluid.boxMax);
+        fire.SetVec3("flameMin", FluidSim::FlameMin());
+        fire.SetVec3("flameMax", FluidSim::FlameMax());
         fire.SetFloat("fluidTime", fluidTime);
         fire.SetFloat("fluidSmokeWeight", fluidParams.smokeDensity);
+        fire.SetInt("cachedFire", cachedFire);
+        fire.SetFloat("hearthGlow", state.fireActivity);
         glDrawArrays(GL_TRIANGLES, 0, 3);
 
         // 5. Velocity-Aligned Motion-Blurred GPU Embers Pass
@@ -485,8 +1287,20 @@ void run(GLFWwindow* window, State& state, const fs::path& base, const std::stri
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, fluid.emberSSBO);
         bindTexture(10, GL_TEXTURE_2D, targets.depth);
         cameraUniforms(sparks, state, w, h, moon);
-        glDrawArraysInstanced(GL_TRIANGLES, 0, 6, fluidParams.emberCount);
+        glDrawArraysInstanced(GL_TRIANGLES, 0, 6, int(fluidParams.emberCount * state.fireActivity));
         glDisable(GL_BLEND);
+
+        if (environment.rain > .005f) {
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            cameraUniforms(rain, state, w, h, moon);
+            rain.SetFloat("rainAmount", environment.rain);
+            rain.SetFloat("windStrength", environment.wind);
+            rain.SetVec3("rainColor", Vec3{.21f, .26f, .34f} * environment.weights.z +
+                                      Vec3{.84f, .85f, .86f} * (1.f - environment.weights.z));
+            glDrawArraysInstanced(GL_TRIANGLES, 0, 6, int(2600 + 4400 * environment.rain));
+            glDisable(GL_BLEND);
+        }
 
         // 6. 5-Level Jimenez Physical HDR Bloom Pyramid
         bloomDown.Use();
@@ -529,6 +1343,12 @@ void run(GLFWwindow* window, State& state, const fs::path& base, const std::stri
         finish.SetVec2("resolution", float(w), float(h));
         glDrawArrays(GL_TRIANGLES, 0, 3);
 
+        auto drawHud = [&] {
+            int ww, wh;
+            glfwGetWindowSize(window, &ww, &wh);
+            hud.Draw(ww, wh, w, h, state.dayPhase, state.weather, state.focusedSlider);
+        };
+        if (captureHud) drawHud();
         if (!output.empty() || state.snap) {
             std::string filename = output.empty() ? "campfire-" + std::to_string(GetTickCount64()) + ".png" : output;
             if (!capture(filename, w, h)) throw std::runtime_error("Cannot save " + filename);
@@ -536,6 +1356,7 @@ void run(GLFWwindow* window, State& state, const fs::path& base, const std::stri
             state.snap = false;
             if (!output.empty()) break;
         }
+        if (showHud && !captureHud) drawHud();
 
         glfwSwapBuffers(window);
         frame++; frames++;
@@ -555,24 +1376,44 @@ void run(GLFWwindow* window, State& state, const fs::path& base, const std::stri
 
     if (glGetError() != GL_NO_ERROR) throw std::runtime_error("OpenGL reported an error");
     fluid.Destroy();
-    GLuint resources[] = {atlas, field, optical, shadows};
-    glDeleteTextures(4, resources);
+    GLuint resources[] = {atlas, shadows, directionalMaps[0], directionalMaps[1], skyMaps.id, skyLightMaps.id};
+    glDeleteTextures(int(std::size(resources)), resources);
     glDeleteTextures(int(std::size(photos)), photos);
     glDeleteBuffers(1, &buffer);
+    glDeleteBuffers(1, &triangleIndices);
+    glDeleteBuffers(1, &treeIndices);
+    glDeleteBuffers(1, &treeAnchors);
     glDeleteVertexArrays(1, &mesh);
     glDeleteVertexArrays(1, &fullscreen);
 }
 
 int main(int argc, char** argv) {
     State state;
-    bool bench = false;
+    bool bench = false, proceduralFire = false, captureHud = false;
     std::string output;
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "--capture" && i + 1 < argc) output = argv[++i];
         else if (arg == "--side") { state.cam.eye = {-3.9f, 1.52f, -4.1f}; state.cam.yaw = .73f; state.cam.pitch = .035f; }
+        else if (arg == "--close") { state.cam.eye = {1.75f, 1.02f, -2.85f}; state.cam.yaw = -.54f; state.cam.pitch = -.11f; }
         else if (arg == "--benchmark") bench = true;
-        else { std::cerr << "CampfireMeadow [--capture output.png] [--side] [--benchmark]\n"; return 2; }
+        else if (arg == "--procedural-fire") proceduralFire = true;
+        else if (arg == "--night") state.dayPhase = 1.f;
+        else if (arg == "--capture-ui") captureHud = true;
+        else if ((arg == "--time" || arg == "--weather") && i + 1 < argc) {
+            char* end = nullptr;
+            const char* text = argv[++i];
+            float value = std::strtof(text, &end);
+            if (end == text || *end || !std::isfinite(value) || value < 0.f || value > 1.f) {
+                std::cerr << arg << " expects a number from 0 to 1\n";
+                return 2;
+            }
+            (arg == "--time" ? state.dayPhase : state.weather) = value;
+        } else {
+            std::cerr << "CampfireMeadow [--time 0..1] [--weather 0..1] [--capture output.png] [--capture-ui]"
+                         " [--side | --close] [--benchmark] [--procedural-fire] [--night]\n";
+            return 2;
+        }
     }
     glfwSetErrorCallback([](int, const char* m) { std::cerr << m << '\n'; });
     if (!glfwInit()) return 1;
@@ -592,7 +1433,7 @@ int main(int argc, char** argv) {
     try {
         if (!LoadOpenGLFunctions()) throw std::runtime_error("OpenGL 4.3 is required");
         std::cout << glGetString(GL_RENDERER) << std::endl;
-        run(w, state, fs::path(exe).parent_path(), output, bench);
+        run(w, state, fs::path(exe).parent_path(), output, bench, proceduralFire, captureHud);
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
         status = 1;

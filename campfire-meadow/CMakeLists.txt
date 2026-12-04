@@ -11,10 +11,10 @@ set(GLFW_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(GLFW_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(glfw URL "${CLOUD}/deps/glfw-3.3.8.zip" DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
 FetchContent_MakeAvailable(glfw)
-add_executable(CampfireMeadow src/main.cpp src/landscape.cpp src/fluid_sim.cpp "${CLOUD}/src/shader.cpp" "${CLOUD}/src/gl_loader.cpp")
+add_executable(CampfireMeadow src/main.cpp src/landscape.cpp src/fluid_sim.cpp src/fire_cache.cpp src/weather_hud.cpp "${CLOUD}/src/shader.cpp" "${CLOUD}/src/gl_loader.cpp")
 target_include_directories(CampfireMeadow PRIVATE "${CLOUD}/src")
 target_compile_definitions(CampfireMeadow PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
-target_link_libraries(CampfireMeadow PRIVATE glfw OpenGL::GL)
+target_link_libraries(CampfireMeadow PRIVATE glfw OpenGL::GL cabinet)
 if(MSVC)
     target_compile_options(CampfireMeadow PRIVATE /utf-8 /W3)
 endif()
@@ -22,7 +22,7 @@ set_target_properties(CampfireMeadow PROPERTIES RUNTIME_OUTPUT_DIRECTORY "$<1:${
 set(OUT "${CMAKE_BINARY_DIR}/bin")
 add_custom_target(MeadowResources ALL
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/shaders" "${OUT}/shaders"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CLOUD}/shaders/screen.vert" "${CLOUD}/shaders/noise.comp" "${CLOUD}/shaders/density.comp" "${CLOUD}/shaders/light.comp" "${OUT}/shaders"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CLOUD}/shaders/screen.vert" "${CLOUD}/shaders/noise.comp" "${OUT}/shaders"
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/assets" "${OUT}/assets")
 add_dependencies(CampfireMeadow MeadowResources)
 

@@ -15,14 +15,16 @@ uniform float u_FireIntensity;
 uniform float u_SmokeProduction;
 uniform vec3 u_Wind;
 uniform float u_Turbulence;
+uniform vec3 u_BoxMin, u_BoxMax;
+uniform vec3 u_LogBase[3], u_LogTip[3];
+uniform vec2 u_LogRadii[3];
 
 void main() {
     ivec3 gid = ivec3(gl_GlobalInvocationID);
     if (gid.x >= u_GridSize.x || gid.y >= u_GridSize.y || gid.z >= u_GridSize.z) return;
 
     vec3 uvw = (vec3(gid) + 0.5) / vec3(u_GridSize);
-    vec2 xz = uvw.xz * 2.0 - 1.0; // [-1, 1] maps to [-2.2m, +2.2m]
-    float y = uvw.y;              // [0, 1] maps to [0m, 6.4m]
+    float y = uvw.y;
 
     vec4 vel = imageLoad(u_Velocity, gid);
     vec4 fld = imageLoad(u_Fields, gid);
@@ -37,19 +39,29 @@ void main() {
     vec3 nCoord2 = vec3(uvw.x * 5.0 + u_Time * 0.25, uvw.y * 4.4 - u_Time * 1.45, uvw.z * 5.0 - u_Time * 0.22);
     vec4 n2 = texture(u_Noise3D, nCoord2);
 
-    vec2 warp = (n1.rg - 0.5) * 0.16;
-
-    // Centered circular outdoor campfire hearth (world radius ~0.76m => norm radius ~0.35)
+    // Start hot fuel over the coals and adjacent to the cross-laid wood.
     float emitMask = 0.0;
-    if (y > 0.015 && y < 0.28) {
-        vec2 p0 = xz + warp * 0.70;
-        float coneR = mix(0.34, 0.09, smoothstep(0.015, 0.26, y));
-        float r0 = length(p0);
-        if (r0 < coneR) {
-            float tongues = smoothstep(0.32, 0.68, n2.r * 0.58 + n2.g * 0.42 + (n1.b - 0.5) * 0.35);
-            float m0 = smoothstep(coneR, 0.04, r0) * smoothstep(0.28, 0.03, y) * smoothstep(0.015, 0.05, y);
-            emitMask = max(emitMask, m0 * (0.42 + 0.92 * tongues));
+    vec3 p = mix(u_BoxMin, u_BoxMax, uvw);
+    if (p.y > .07 && p.y < 1.25 && dot(p.xz, p.xz) < .98) {
+        float coal = (1.0 - smoothstep(.34, .74, length(p.xz))) *
+                     smoothstep(.07, .14, p.y) * (1.0 - smoothstep(.22, .39, p.y));
+        p.xz += (n1.rg - .5) * .18;
+        float wood = 0.0;
+        for (int i = 0; i < 3; ++i) {
+            vec3 start = u_LogBase[i];
+            vec3 axis = u_LogTip[i] - start;
+            float along = clamp(dot(p.xz - start.xz, axis.xz) / dot(axis.xz, axis.xz), 0.0, 1.0);
+            float radius = mix(u_LogRadii[i].x, u_LogRadii[i].y, along);
+            vec3 d = p - (start + along * axis);
+            float height = d.y - radius * .60;
+            float rise = smoothstep(-.01, .14, height) * (1.0 - smoothstep(.30, .80, height));
+            float width = radius + .075 + .085 * smoothstep(.09, .72, height);
+            float across = 1.0 - smoothstep(.04, width, length(d.xz));
+            float ends = smoothstep(.04, .22, along) * (1.0 - smoothstep(.79, .96, along));
+            float pulse = .28 + 1.15 * smoothstep(.30, .70, n2[(i + 1) % 4]);
+            wood = max(wood, across * rise * ends * pulse);
         }
+        emitMask = max(wood * 1.30, coal * (.25 + .56 * n2.r));
     }
 
     if (emitMask > 0.001) {

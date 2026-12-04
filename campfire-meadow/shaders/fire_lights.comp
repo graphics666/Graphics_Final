@@ -1,0 +1,58 @@
+#version 430 core
+layout(local_size_x = 64) in;
+
+layout(binding = 2) uniform sampler3D flameField;
+layout(rgba32f, binding = 0) writeonly uniform image2D fireLights;
+uniform vec3 flameMin, flameMax;
+
+shared vec4 energy[64];
+shared vec4 moments[64];
+
+void main() {
+    const ivec3 grid = ivec3(24, 32, 24);
+    const int samples = grid.x * grid.y * grid.z;
+    int lobe = int(gl_WorkGroupID.x);
+    int lane = int(gl_LocalInvocationIndex);
+    vec3 sum = vec3(0.0);
+    vec3 moment = vec3(0.0);
+    float weight = 0.0;
+    float radius2 = 0.0;
+
+    for (int i = lane; i < samples; i += 64) {
+        ivec3 cell = ivec3(i % grid.x, (i / grid.x) % grid.y, i / (grid.x * grid.y));
+        vec3 uv = (vec3(cell) + .5) / vec3(grid);
+        vec3 p = mix(flameMin, flameMax, uv);
+        vec3 emission = textureLod(flameField, uv, 0.0).rgb;
+        if (lobe < 4) {
+            // Overlap lobes to avoid a jump as a bright feature crosses the fire center.
+            vec2 quadrant = vec2((lobe & 1) == 0 ? -1.0 : 1.0, lobe < 2 ? -1.0 : 1.0);
+            vec2 blend = smoothstep(-.38, .38, p.xz * quadrant);
+            emission *= blend.x * blend.y;
+        }
+        float luminance = dot(emission, vec3(.2126, .7152, .0722));
+        sum += emission;
+        moment += p * luminance;
+        weight += luminance;
+        radius2 += dot(p, p) * luminance;
+    }
+    energy[lane] = vec4(sum, radius2);
+    moments[lane] = vec4(moment, weight);
+    barrier();
+    for (int stride = 32; stride > 0; stride /= 2) {
+        if (lane < stride) {
+            energy[lane] += energy[lane + stride];
+            moments[lane] += moments[lane + stride];
+        }
+        barrier();
+    }
+
+    if (lane == 0) {
+        float w = moments[0].w;
+        vec3 center = w > 1e-4 ? moments[0].xyz / w : vec3(0.0, 1.0, 0.0);
+        float spread = max(0.0, energy[0].w / max(w, 1e-4) - dot(center, center));
+        vec3 size = flameMax - flameMin;
+        vec3 integrated = energy[0].rgb * (size.x * size.y * size.z / float(samples));
+        imageStore(fireLights, ivec2(lobe, 0), vec4(center, spread));
+        imageStore(fireLights, ivec2(lobe, 1), vec4(integrated, 1.0));
+    }
+}

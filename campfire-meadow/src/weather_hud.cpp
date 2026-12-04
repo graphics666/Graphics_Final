@@ -1,0 +1,110 @@
+#include "weather_hud.h"
+#include <algorithm>
+#include <cstdint>
+#include <stdexcept>
+#include <vector>
+
+WeatherHudLayout WeatherHudLayout::ForWindow(int windowWidth, int windowHeight) {
+    float scale = std::min({1.f, float(windowWidth) / (width + 32.f),
+                            float(windowHeight) / (height + 32.f)});
+    return {float(windowWidth) - (width + 18.f) * scale, 18.f * scale, scale};
+}
+
+int WeatherHudLayout::SliderAt(double cursorX, double cursorY) const {
+    if (cursorX < x || cursorX >= x + width * scale ||
+        cursorY < y || cursorY >= y + height * scale) return -1;
+    return cursorY < y + height * .5f * scale ? 0 : 1;
+}
+
+float WeatherHudLayout::ValueAt(double cursorX) const {
+    float local = float((cursorX - x) / scale);
+    return std::clamp((local - trackLeft) / (trackRight - trackLeft), 0.f, 1.f);
+}
+
+WeatherHud::~WeatherHud() {
+    if (labels) glDeleteTextures(1, &labels);
+}
+
+void WeatherHud::Init(const std::string& vertexPath, const std::string& fragmentPath) {
+    if (!shader.LoadGraphics(vertexPath, fragmentPath))
+        throw std::runtime_error("Could not load the weather controls");
+
+    constexpr int width = int(WeatherHudLayout::width), height = int(WeatherHudLayout::height);
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = -height;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    void* pixels = nullptr;
+    HDC dc = CreateCompatibleDC(nullptr);
+    HBITMAP bitmap = dc ? CreateDIBSection(dc, &info, DIB_RGB_COLORS, &pixels, nullptr, 0) : nullptr;
+    if (!bitmap) {
+        if (dc) DeleteDC(dc);
+        throw std::runtime_error("Cannot draw weather control labels");
+    }
+    auto previous = SelectObject(dc, bitmap);
+    PatBlt(dc, 0, 0, width, height, BLACKNESS);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, RGB(255, 255, 255));
+    auto draw = [&](const wchar_t* text, int left, int top, int right, UINT align) {
+        RECT rect{left, top, right, top + 23};
+        DrawTextW(dc, text, -1, &rect, align | DT_SINGLELINE | DT_NOPREFIX);
+    };
+    HFONT heading = CreateFontW(-16, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                               OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+                               DEFAULT_PITCH, L"Microsoft YaHei UI");
+    HFONT small = CreateFontW(-12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+                             DEFAULT_PITCH, L"Microsoft YaHei UI");
+    auto oldFont = SelectObject(dc, heading);
+    draw(L"时间", 18, 12, 282, DT_LEFT);
+    draw(L"天气", 18, 86, 282, DT_LEFT);
+    SelectObject(dc, small);
+    for (int row = 0; row < 2; ++row) {
+        const wchar_t* left  = row == 0 ? L"白天" : L"晴朗";
+        const wchar_t* mid   = row == 0 ? L"夕阳" : L"阴天";
+        const wchar_t* right = row == 0 ? L"夜晚" : L"雨天";
+        int y = 58 + row * 74;
+        draw(left, 18, y, 282, DT_LEFT);
+        draw(mid, 18, y, 282, DT_CENTER);
+        draw(right, 18, y, 282, DT_RIGHT);
+    }
+    SelectObject(dc, oldFont);
+    GdiFlush();
+    std::vector<std::uint8_t> mask(width * height);
+    const auto* bgra = static_cast<const std::uint32_t*>(pixels);
+    for (size_t i = 0; i < mask.size(); ++i) mask[i] = std::uint8_t(bgra[i] & 0xff);
+    SelectObject(dc, previous);
+    DeleteObject(heading);
+    DeleteObject(small);
+    DeleteObject(bitmap);
+    DeleteDC(dc);
+
+    glGenTextures(1, &labels);
+    glBindTexture(GL_TEXTURE_2D, labels);
+    constexpr GLenum r8 = 0x8229;
+    glTexImage2D(GL_TEXTURE_2D, 0, r8, width, height, 0, GL_RED, GL_UNSIGNED_BYTE, mask.data());
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+}
+
+void WeatherHud::Draw(int windowWidth, int windowHeight, int framebufferWidth, int framebufferHeight,
+                      float timeOfDay, float weather, int focus) const {
+    auto layout = WeatherHudLayout::ForWindow(windowWidth, windowHeight);
+    shader.Use();
+    shader.SetVec2("resolution", float(framebufferWidth), float(framebufferHeight));
+    shader.SetVec2("windowSize", float(windowWidth), float(windowHeight));
+    shader.SetVec2("panelOrigin", layout.x, layout.y);
+    shader.SetFloat("panelScale", layout.scale);
+    shader.SetVec2("values", timeOfDay, weather);
+    shader.SetInt("focus", focus);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, labels);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glDisable(GL_BLEND);
+}

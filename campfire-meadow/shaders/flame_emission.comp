@@ -1,0 +1,52 @@
+#version 430 core
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+layout(binding = 0) uniform sampler3D fluidField;
+layout(binding = 2) uniform sampler3D detailField;
+layout(binding = 3) uniform sampler3D curlField;
+layout(rgba16f, binding = 0) writeonly uniform image3D flameField;
+
+uniform vec3 fluidMin, fluidMax, flameMin, flameMax;
+uniform float time, intensity;
+
+void main() {
+    ivec3 cell = ivec3(gl_GlobalInvocationID);
+    ivec3 size = imageSize(flameField);
+    if (any(greaterThanEqual(cell, size))) return;
+
+    vec3 uv = (vec3(cell) + .5) / vec3(size);
+    vec3 p = mix(flameMin, flameMax, uv);
+    vec3 fluidScale = 1.0 / (fluidMax - fluidMin);
+    vec3 flow = p - vec3(.09, 1.25, .035) * time;
+    vec3 curl = textureLod(curlField, flow * .63, 0.0).xyz;
+    vec3 samplePos = p + curl * mix(.032, .155, smoothstep(.32, 1.90, p.y));
+    vec4 fields = textureLod(fluidField, (samplePos - fluidMin) * fluidScale, 0.0);
+    float fuel = fields.b;
+    float temperature = fields.g;
+    if (fuel < .012 || temperature < .24) {
+        imageStore(flameField, cell, vec4(0.0));
+        return;
+    }
+
+    // The luminous region follows the hot fuel-air interface. A weaker interior
+    // term leaves visible gaps between sheets even where fuel is abundant.
+    vec4 detail = textureLod(detailField, (flow + curl * .045) * vec3(.94, .30, 1.03), 0.0);
+    float fuelMix = fuel * (.18 + 1.75 * detail.g);
+    float fuelAtFront = mix(.31, .12, smoothstep(.30, 2.24, p.y));
+    float front = (fuelMix - fuelAtFront) / (.023 + .068 * fuelAtFront);
+    float breakup = smoothstep(.35, .62, detail.g + (detail.r - .5) * .42);
+    float sheet = exp(-front * front) * smoothstep(.54, .83, detail.a) * breakup;
+    float hotFuel = smoothstep(.27, 1.18, temperature) * smoothstep(.015, .075, fuel);
+    float edge = smoothstep(.04, .20, p.y) * (1.0 - smoothstep(1.30, 2.36, p.y));
+    edge *= 1.0 - smoothstep(.88, 1.0, max(abs(uv.x * 2.0 - 1.0), abs(uv.z * 2.0 - 1.0)));
+    float pocket = smoothstep(.35, .65, detail.g) * smoothstep(.085, .46, fuel);
+    float reaction = hotFuel * edge * (sheet + .018 * pocket);
+
+    // The solver stores relative heat. Map it to an RGB incandescence ramp in linear light.
+    float heat = clamp((temperature - .56) / 2.85 + (detail.r - .5) * .32 - .14 * p.y, 0.0, 1.0);
+    vec3 amber = mix(vec3(1.0, .017, .0004), vec3(1.0, .26, .012), smoothstep(.14, .74, heat));
+    vec3 spectrum = mix(amber, vec3(1.0, .62, .16), smoothstep(.66, 1.0, heat));
+    float extinction = reaction * 3.9;
+    vec3 emission = extinction * spectrum * mix(1.35, 40.0, heat * heat) * intensity;
+    imageStore(flameField, cell, vec4(emission, extinction));
+}

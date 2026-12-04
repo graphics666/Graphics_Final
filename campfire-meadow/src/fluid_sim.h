@@ -4,6 +4,8 @@
 #include "math_utils.h"
 #include <string>
 
+class FireCache;
+
 struct SimParams {
     bool warehouseEnv = true; // Unified masterpiece scene (true = Industrial Warehouse, false = Pure Black Studio)
     bool enableTAA = true;    // Temporal Volumetric Accumulation Denoiser
@@ -90,14 +92,28 @@ public:
     void Destroy();
     void Reset();
     void Step(const SimParams& p, float dt, float time);
-    void UpdateLightGrid(const SimParams& p);
+    void StepEmbers(const SimParams& p, float dt, float time);
+    void UpdateLighting(const SimParams& p, float time);
+    void UpdateCachedLighting(const SimParams& p, const FireCache& cache, float wind, float fireActivity, float time);
     void Warmup(const SimParams& p, int frames, float& simTime);
 
     GLuint GetVelocityTex() const { return velTex[velIdx]; }
     GLuint GetFieldTex() const { return fieldTex[fieldIdx]; }
-    GLuint GetLightTex() const { return lightTex[lightIdx]; }
+    GLuint GetLightTex() const { return lightIdx < 0 ? lightSeedTex : lightTex[lightIdx]; }
+    GLuint GetFlameTex() const { return flameTex; }
+    GLuint GetFireLights() const { return fireLights; }
+    static Vec3 FlameMin() { return {-1.60f, .0f, -1.60f}; }
+    static Vec3 FlameMax() { return {1.60f, 2.88f, 1.60f}; }
 
 private:
+    GLuint flameTex = 0;
+    GLuint fireLights = 0;
+    GLuint lightSeedTex = 0;
+    Shader csFlame;
+    Shader csCachedFire;
+    Shader csFireLights;
+
     GLuint Create3DTexture(int w, int h, int d, GLenum internalFmt, GLenum wrapMode);
     void Generate3DNoiseTextures();
+    void UpdateFireLights(const SimParams& p);
 };

@@ -1,45 +1,32 @@
 #version 430 core
 layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
 
-// High-Resolution 64x72x64 3D Multi-Bounce Volumetric Fire Radiance Propagation Field!
-// Solves isotropic + upward-biased radiative transport through dense smoke to produce
-// authentic warm golden-ochre/toasted-amber internal multiple scattering deep inside billowing clouds!
-layout(binding = 0) uniform sampler3D u_FluidFields;
+layout(binding = 0) uniform sampler3D u_SeedOrFields;
 layout(binding = 1) uniform sampler3D u_LightIn;
+layout(binding = 2) uniform sampler3D flameField;
 layout(rgba16f, binding = 0) writeonly uniform image3D u_LightOut;
 
 uniform ivec3 u_LightGridSize;
 uniform int u_Pass; // 0 = seed from blackbody fire emission, 1 = multi-bounce radiative diffusion
 uniform float u_SmokeDensity;
-uniform float u_FireEmission;
-
-vec3 fireSeedColor(float T) {
-    if (T < 0.14) return vec3(0.0);
-    float x = clamp((T - 0.14) * 0.68, 0.0, 1.6);
-    // Warm golden-amber firelight spectrum for illuminating smoke billows (not muddy blood-red!)
-    vec3 c1 = vec3(1.85, 0.52, 0.08);
-    vec3 c2 = vec3(3.60, 1.55, 0.34);
-    vec3 c3 = vec3(5.20, 3.10, 1.05);
-    vec3 col = (x < 0.65) ? mix(vec3(0.0), c1, x / 0.65)
-             : (x < 1.15) ? mix(c1, c2, (x - 0.65) / 0.50)
-                          : mix(c2, c3, (x - 1.15) / 0.45);
-    return col * pow(x, 1.25) * u_FireEmission;
-}
+uniform vec3 fluidMin, fluidMax, flameMin, flameMax;
 
 void main() {
     ivec3 gid = ivec3(gl_GlobalInvocationID);
     if (gid.x >= u_LightGridSize.x || gid.y >= u_LightGridSize.y || gid.z >= u_LightGridSize.z) return;
 
-    vec3 uvw = (vec3(gid) + 0.5) / vec3(u_LightGridSize);
-    vec4 fld = texture(u_FluidFields, uvw);
-    float smoke = fld.r * u_SmokeDensity;
-    float temp = fld.g;
-
     if (u_Pass == 0) {
-        vec3 em = fireSeedColor(temp);
+        vec3 uvw = (vec3(gid) + 0.5) / vec3(u_LightGridSize);
+        float smoke = texture(u_SeedOrFields, uvw).r * u_SmokeDensity;
+        vec3 flameUV = (mix(fluidMin, fluidMax, uvw) - flameMin) / (flameMax - flameMin);
+        vec3 em = vec3(0);
+        if (all(greaterThan(flameUV, vec3(0))) && all(lessThan(flameUV, vec3(1))))
+            em = texture(flameField, flameUV).rgb;
         imageStore(u_LightOut, gid, vec4(em, smoke));
     } else {
-        vec3 selfEm = fireSeedColor(temp);
+        vec4 seed = texelFetch(u_SeedOrFields, gid, 0);
+        vec3 selfEm = seed.rgb;
+        float smoke = seed.a;
         vec3 accum = texelFetch(u_LightIn, gid, 0).rgb * 0.16;
         float wSum = 0.16;
 

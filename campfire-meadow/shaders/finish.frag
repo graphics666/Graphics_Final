@@ -4,7 +4,7 @@ layout(binding=10) uniform sampler2D bloomTex;
 uniform vec2 resolution;
 out vec4 color;
 
-// AgX Cinema Tone Mapping (preserves fire orange/red saturation & rich nocturnal blue depth)
+// AgX view transform; the final pass explicitly encodes the display transfer function.
 vec3 agxDefaultContrastApprox(vec3 x) {
     vec3 x2 = x * x;
     vec3 x4 = x2 * x2;
@@ -36,12 +36,16 @@ vec3 agxToneMap(vec3 val) {
     val = clamp(log2(val), minEv, maxEv);
     val = (val - minEv) / (maxEv - minEv);
     val = agxDefaultContrastApprox(val);
-    // Rich cinema night contrast: crisp shadow toe + warm saturation without crushing detail
     float luma = dot(val, vec3(.2126, .7152, .0722));
-    val = mix(vec3(luma), val, 1.15);
-    val = pow(max(val, vec3(0.0)), vec3(1.16));
+    val = mix(vec3(luma), val, 1.02);
+    val = pow(max(val, vec3(0.0)), vec3(1.08));
     val = agxMatInv * val;
-    return clamp(val, 0.0, 1.0);
+    return pow(clamp(val, 0.0, 1.0), vec3(2.2));
+}
+
+vec3 linearToSRGB(vec3 x) {
+    return mix(12.92 * x, 1.055 * pow(max(x, vec3(0.0)), vec3(1.0 / 2.4)) - .055,
+               greaterThan(x, vec3(.0031308)));
 }
 
 // Gentle FidelityFX-style Contrast-Adaptive Micro-Sharpening for crisp grass, bark & ridges
@@ -66,16 +70,16 @@ float ditherHash(vec2 p) {
 
 void main() {
     vec2 uv = gl_FragCoord.xy / resolution;
-    vec3 hdr = microSharpen(uv, .18);
+    vec3 hdr = microSharpen(uv, .065);
     vec3 bloom = texture(bloomTex, uv).rgb;
-    hdr += bloom * .26;
+    hdr += bloom * .16;
 
     // Subtle cinema lens vignette & exposure balance
     vec2 dv = uv - .5;
     float vig = 1.0 - .14 * dot(dv, dv);
-    hdr *= 1.08 * vig;
+    hdr *= 1.12 * vig;
 
-    vec3 mapped = agxToneMap(hdr);
+    vec3 mapped = linearToSRGB(agxToneMap(hdr));
     // Ultra-fine perceptual film dither eliminates 8-bit dark night-sky banding
     mapped += ditherHash(gl_FragCoord.xy) * (1.2 / 255.0);
     color = vec4(clamp(mapped, 0.0, 1.0), 1.0);
