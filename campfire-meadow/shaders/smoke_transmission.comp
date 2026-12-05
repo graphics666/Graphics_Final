@@ -1,0 +1,55 @@
+#version 430 core
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+layout(binding = 0) uniform sampler3D fluidField;
+layout(binding = 5) uniform sampler3D smokeNoise;
+layout(binding = 15) uniform sampler2D fireLights;
+layout(rgba16f, binding = 0) writeonly uniform image3D opticalDepth;
+uniform vec3 fluidMin, fluidMax, lightDirection;
+uniform float smokeWeight, fluidTime;
+uniform bool cachedFire;
+
+float extinction(vec3 p, vec3 scale) {
+    float density = textureLod(fluidField, (p - fluidMin) * scale, 0.0).r;
+    if (cachedFire) return density * .52 * smokeWeight;
+    vec3 flow = p - vec3(.10, .78, .035) * fluidTime;
+    float erosion = textureLod(smokeNoise, flow * .64, 0.0).a;
+    float dilute = smoothstep(.37, 1.32, p.y) * (1.0 - smoothstep(4.2, fluidMax.y, p.y));
+    return max(density - .085 - .14 * erosion, 0.0) * dilute * .38 * smokeWeight;
+}
+
+float integrate(vec3 p, vec3 ray, vec3 scale, float maxDistance) {
+    vec3 edge = mix(fluidMin, fluidMax, greaterThanEqual(ray, vec3(0.0)));
+    vec3 distance = abs(edge - p) / max(abs(ray), vec3(1e-5));
+    float reach = min(maxDistance, min(distance.x, min(distance.y, distance.z)));
+    const int steps = 10;
+    float tau = 0.0, previous = 0.0;
+    for (int i = 1; i <= steps; ++i) {
+        float f = float(i) / float(steps);
+        float next = reach * f * (.45 + .55 * f);
+        vec3 samplePos = p + ray * (.5 * (next + previous));
+        tau += extinction(samplePos, scale) * (next - previous);
+        previous = next;
+    }
+    return tau;
+}
+
+void main() {
+    ivec3 cell = ivec3(gl_GlobalInvocationID);
+    ivec3 size = imageSize(opticalDepth);
+    if (any(greaterThanEqual(cell, size))) return;
+    vec3 uv = (vec3(cell) + .5) / vec3(size);
+    float density = textureLod(fluidField, uv, 0.0).r;
+    if (density <= (cachedFire ? .003 : .075)) {
+        imageStore(opticalDepth, cell, vec4(0.0));
+        return;
+    }
+    vec3 p = mix(fluidMin, fluidMax, uv);
+    vec3 scale = 1.0 / (fluidMax - fluidMin);
+    vec3 fireRay = texelFetch(fireLights, ivec2(4, 0), 0).xyz - p;
+    float fireDistance = length(fireRay);
+    float sun = integrate(p, lightDirection, scale, 10.0);
+    float sky = integrate(p, vec3(0.0, 1.0, 0.0), scale, 10.0);
+    float fire = integrate(p, fireRay / max(fireDistance, .001), scale, fireDistance);
+    imageStore(opticalDepth, cell, vec4(sun, sky, fire, 0.0));
+}

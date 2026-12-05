@@ -5,6 +5,7 @@ layout(binding = 2) uniform sampler3D fluidLight;
 layout(binding = 3) uniform sampler3D flameField;
 layout(binding = 4) uniform sampler2DArray skyLighting;
 layout(binding = 5) uniform sampler3D smokeNoise;
+layout(binding = 6) uniform sampler3D smokeOpticalDepth;
 layout(binding = 8) uniform samplerCube fireShadow;
 layout(binding = 9) uniform sampler2D scenery;
 layout(binding = 10) uniform sampler2D sceneDepth;
@@ -13,6 +14,8 @@ layout(binding = 15) uniform sampler2D fireLights;
 uniform vec2 resolution, projection, clipRange;
 uniform vec3 eye, rightAxis, upAxis, frontAxis, moonDirection;
 uniform vec3 skyWeights, skyAngles, directLight, shadowDirection;
+uniform vec3 duskSky, stormTint;
+uniform vec3 cloudShadow;
 uniform vec3 fluidMin, fluidMax, flameMin, flameMax;
 uniform float fluidTime, fluidSmokeWeight;
 uniform bool cachedFire, prefilteredSky;
@@ -34,15 +37,19 @@ vec3 smokeSky() {
     vec3 clear = vec3(0.0);
     if (skyWeather.x < 1.0) {
         for (int i = 0; i < 3; ++i) {
-            if (skyWeights[i] > .001)
-                clear += skyWeights[i] * textureLod(skyLighting, vec3(.5 + skyAngles[i] / 6.2831853, .11, float(i)), lod).rgb;
+            if (skyWeights[i] > .001) {
+                vec3 light = textureLod(skyLighting, vec3(.5 + skyAngles[i] / 6.2831853, .11, float(i)), lod).rgb;
+                if (i == 1 && duskSky.x > .001) {
+                    vec3 afterglow = textureLod(skyLighting, vec3(.5 + duskSky.y / 6.2831853, .11, 4.0), lod).rgb;
+                    light = mix(light, afterglow, duskSky.x);
+                }
+                clear += skyWeights[i] * light;
+            }
         }
     }
     if (skyWeather.x <= 0.0) return clear;
     vec3 storm = textureLod(skyLighting, vec3(.5, .11, 3.0), lod).rgb;
-    vec3 tint = skyWeights.x * vec3(.92, .97, 1.0) + skyWeights.y * vec3(.55, .41, .33)
-              + skyWeights.z * vec3(.035, .041, .062);
-    return mix(clear, storm * tint * (1.0 - .26 * skyWeather.y), skyWeather.x);
+    return mix(clear, storm * stormTint * (1.0 - .26 * skyWeather.y), skyWeather.x);
 }
 
 vec2 intersectBox(vec3 lo, vec3 hi, vec3 invRay, float opaque) {
@@ -109,7 +116,8 @@ void main() {
     float trans = 1.0;
     vec3 radiance = vec3(0.0);
     vec3 skyScattering = smokeSky() * 1.32;
-    vec3 sunScattering = directLight * (.44 * hg(.50, dot(rd, moonDirection)));
+    float keyAngle = dot(rd, moonDirection);
+    vec3 sunScattering = directLight * (.68 * hg(.55, keyAngle));
     bool solarLight = dot(sunScattering, vec3(1.0)) > .004;
     vec3 lightRight = normalize(cross(-shadowDirection, vec3(0.0, 1.0, 0.0)));
     vec3 lightUp = cross(lightRight, -shadowDirection);
@@ -145,19 +153,28 @@ void main() {
                 float d2 = dot(toFire, toFire);
                 float phase = .48 + .52 * hg(.32, dot(rd, toFire * inversesqrt(max(d2, 1e-4))));
                 vec3 localScattering = textureLod(fluidLight, fluidUV, 0.0).rgb * .075;
-                vec3 directScattering = lightEnergy * .075 * phase / (.52 + d2);
+                vec3 transmission = exp(-textureLod(smokeOpticalDepth, fluidUV, 0.0).rgb);
+                vec3 directScattering = lightEnergy * .075 * phase * transmission.z / (.52 + d2);
                 float lit = 1.0;
                 if (solarLight) {
                     vec3 samplePos = shadowStart + shadowRay * t;
                     float keyDepth = textureLod(solarShadow, samplePos.xy, 0.0).r;
                     lit = smoothstep(-.00052, .00052, keyDepth - samplePos.z);
+                    if (cloudShadow.z > .001) {
+                        vec2 point = p.xz + (cloudShadow.y - p.y) * moonDirection.xz / max(.14, moonDirection.y);
+                        vec2 uv = clamp(.5 + point * cloudShadow.x, 0.0, 1.0);
+                        lit *= 1.0 - cloudShadow.z * textureLod(skyLighting, vec3(uv, 10.0), 0.0).r;
+                    }
                 }
-                float sunsetSmoke = skyWeights.y * (1.0 - .72 * skyWeather.y)
+                float sunsetSmoke = skyWeights.y * (1.0 - duskSky.x) * (1.0 - skyWeather.x)
                                   * smoothstep(.30, 1.85, p.y)
-                                  * (.14 + .86 * hg(.36, dot(rd, moonDirection)));
+                                  * (.14 + .86 * hg(.36, keyAngle));
                 vec3 warmSkyScatter = vec3(1.22, .39, .095) * sunsetSmoke * .20;
-                smokeLight = localScattering + directScattering + skyScattering
-                           + warmSkyScatter + sunScattering * lit;
+                // A fraction of diffuse skylight reaches the smoke from the
+                // rest of the hemisphere even when its zenith is occluded.
+                smokeLight = localScattering + directScattering
+                           + skyScattering * mix(.31, 1.0, transmission.y)
+                           + (warmSkyScatter + sunScattering * lit) * transmission.x;
             }
         }
 

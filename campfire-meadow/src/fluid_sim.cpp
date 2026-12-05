@@ -8,6 +8,7 @@
 static int DivUp(int a, int b) { return (a + b - 1) / b; }
 static constexpr int flameWidth = 144, flameHeight = 112;
 static constexpr int fireLightColumns = 5; // Four lobes and an aggregate for fog and contact.
+static constexpr int transmissionWidth = 40, transmissionHeight = 56;
 
 GLuint FluidSim::Create3DTexture(int w, int h, int d, GLenum internalFmt, GLenum wrapMode) {
     GLuint tex = 0;
@@ -36,6 +37,7 @@ bool FluidSim::LoadShaders(const std::string& shaderDir) {
     ok &= csFlame.LoadCompute(shaderDir + "/flame_emission.comp");
     ok &= csCachedFire.LoadCompute(shaderDir + "/cached_fire.comp");
     ok &= csFireLights.LoadCompute(shaderDir + "/fire_lights.comp");
+    ok &= csSmokeTransmission.LoadCompute(shaderDir + "/smoke_transmission.comp");
     ok &= csParticles.LoadCompute(shaderDir + "/particles.comp");
     return ok;
 }
@@ -68,6 +70,8 @@ bool FluidSim::Init(const std::string& shaderDir) {
     divergenceTex = Create3DTexture(kGridX, kGridY, kGridZ, GL_R16F,    GL_CLAMP_TO_EDGE);
     flameTex = Create3DTexture(flameWidth, flameHeight, flameWidth, GL_RGBA16F, GL_CLAMP_TO_EDGE);
     lightSeedTex = Create3DTexture(kLightX, kLightY, kLightZ, GL_RGBA16F, GL_CLAMP_TO_EDGE);
+    smokeOpticalDepth = Create3DTexture(transmissionWidth, transmissionHeight, transmissionWidth,
+                                      GL_RGBA16F, GL_CLAMP_TO_EDGE);
 
     glGenTextures(1, &fireLights);
     glBindTexture(GL_TEXTURE_2D, fireLights);
@@ -250,6 +254,25 @@ void FluidSim::UpdateFireLights(const SimParams& p) {
     }
 }
 
+void FluidSim::UpdateSmokeTransmission(float smokeDensity, float time, Vec3 lightDirection, bool cachedFire) {
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_3D, GetFieldTex());
+    glActiveTexture(GL_TEXTURE0 + 5);
+    glBindTexture(GL_TEXTURE_3D, noise3D);
+    glActiveTexture(GL_TEXTURE0 + 15);
+    glBindTexture(GL_TEXTURE_2D, fireLights);
+    csSmokeTransmission.Use();
+    csSmokeTransmission.SetVec3("fluidMin", boxMin);
+    csSmokeTransmission.SetVec3("fluidMax", boxMax);
+    csSmokeTransmission.SetVec3("lightDirection", lightDirection);
+    csSmokeTransmission.SetFloat("smokeWeight", smokeDensity);
+    csSmokeTransmission.SetFloat("fluidTime", time);
+    csSmokeTransmission.SetInt("cachedFire", cachedFire ? 1 : 0);
+    glBindImageTexture(0, smokeOpticalDepth, 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_RGBA16F);
+    glDispatchCompute(DivUp(transmissionWidth, 4), DivUp(transmissionHeight, 4), DivUp(transmissionWidth, 4));
+    glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
+}
+
 void FluidSim::Step(const SimParams& p, float dt, float time) {
     const int gx = DivUp(kGridX, 4);
     const int gy = DivUp(kGridY, 4);
@@ -423,5 +446,6 @@ void FluidSim::Destroy() {
     delTex(flameTex);
     delTex(fireLights);
     delTex(lightSeedTex);
+    delTex(smokeOpticalDepth);
     if (emberSSBO) { glDeleteBuffers(1, &emberSSBO); emberSSBO = 0; }
 }

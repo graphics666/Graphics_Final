@@ -47,7 +47,7 @@ def bake(assets: Path, name: str) -> None:
 
     # Use the same directional light split as the diffuse bake. Feather the
     # removed disk into the surrounding radiance to avoid a hole in reflections.
-    if name != "storm":
+    if name not in ("storm", "dusk"):
         light = np.array([np.cos(elevation) * np.cos(azimuth), np.sin(elevation),
                           np.cos(elevation) * np.sin(azimuth)])
         alignment = directions(*sky.shape[:2]) @ light
@@ -70,3 +70,5 @@ if __name__ == "__main__":
     args = parser.parse_args()
     for preset in ("day", "sunset", "night", "storm"):
         bake(args.assets, preset)
+    if (args.assets / "dusk-sky.hdrtex").is_file():
+        bake(args.assets, "dusk")

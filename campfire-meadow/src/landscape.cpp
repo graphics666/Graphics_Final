@@ -6,6 +6,7 @@
 #include <random>
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 const std::array<HearthLog, 3> hearthCrossLogs{{
     {{-.84f, .18f, -.44f}, {.68f, .27f, -.18f}, .12f, .145f, .02f, 32, 12},
@@ -128,7 +129,10 @@ enum Material {
     Petal = 16,
     FlowerDisk = 17,
     DistantConifer = 18,
-    MatureFirBark = 19
+    MatureFirBark = 19,
+    SageStem = 25,
+    SageLeaf = 26,
+    ForbStem = 27
 };
 
 struct RockVertex {
@@ -152,6 +156,11 @@ std::vector<std::vector<RockVertex>> loadScannedRocks(const std::filesystem::pat
         rock.resize(vertices);
         if (!file.read(reinterpret_cast<char*>(rock.data()), std::streamsize(rock.size() * sizeof(RockVertex))))
             throw std::runtime_error("Incomplete scanned rock");
+        for (const auto& vertex : rock) {
+            const auto& p = vertex.position;
+            if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
+                throw std::runtime_error("Invalid scan position");
+        }
     }
     return rocks;
 }
@@ -288,66 +297,109 @@ struct Builder {
         Vec3 up = Cross(axis, side);
         float offset = random(), length = Length(b - a);
         float knotPhase = random(0.f, 6.28f);
+        const bool firewood = mat == Firewood;
+        if (firewood) {
+            float roll = (offset - .5f) * 2.1f;
+            side = side * cosf(roll) + up * sinf(roll);
+            up = Cross(axis, side);
+        }
 
-        auto surface = [&](float t, float u) -> Vec3 {
-            float ang = u * 2.f * pi;
-            float rBase = radius + (endRadius - radius) * t;
-            float barkDisp = 1.f;
-            if (mat == Firewood) {
-                barkDisp += .075f * sinf(ang * 5.f + t * 4.5f + knotPhase)
-                          + .045f * cosf(ang * 9.f - t * 8.f + offset * 12.f)
-                          + .018f * sinf(ang * 19.f + t * 3.1f);
+        int splitStart = int(std::round(sides * (.278f + .096f * offset)));
+        int splitEnd = sides - splitStart;
+        float angleStart = 2.f * pi * splitStart / sides;
+        float angleEnd = 2.f * pi * splitEnd / sides;
+        float acrossStart = sinf(angleStart), acrossEnd = sinf(angleEnd);
+
+        auto barkRadius = [&](float t, float angle) {
+            float r = radius + (endRadius - radius) * t;
+            if (firewood) {
+                r *= 1.f + .075f * sinf(angle * 5.f + t * 4.5f + knotPhase)
+                         + .045f * cosf(angle * 9.f - t * 8.f + offset * 12.f)
+                         + .024f * sinf(angle * 19.f + t * 3.1f);
             }
-            // Clip one side to a chord: a real split face, with a separate wood material.
-            float radialX = mat == Firewood ? std::max(-.38f, cosf(ang)) : cosf(ang);
-            if (mat == Firewood) barkDisp = 1.f + (barkDisp - 1.f) * smooth(-.38f, -.05f, cosf(ang));
-            Vec3 radial = (side * radialX + up * sinf(ang)) * barkDisp;
+            return r;
+        };
+        auto surface = [&](float t, float u, bool split) -> Vec3 {
+            float angle = u * 2.f * pi;
+            float r = barkRadius(t, angle);
+            float x = cosf(angle) * r, y = sinf(angle) * r;
+            if (split) {
+                float width = (sinf(angle) - acrossStart) / (acrossEnd - acrossStart);
+                float left = barkRadius(t, angleStart), right = barkRadius(t, angleEnd);
+                x = cosf(angleStart) * (left + (right - left) * width);
+                y = acrossStart * left * (1.f - width) + acrossEnd * right * width;
+                // Long fibers pull the split along a few uneven ridges. The
+                // relief vanishes where the split meets the bark.
+                float position = width + .085f * sinf(t * 5.f + knotPhase);
+                float furrows = noise(position * 9.f + 2.f, t * 2.2f + offset * 13.f);
+                float ridge = 1.f - fabsf(2.f * position - 1.f);
+                float edge = std::max(0.f, 4.f * width * (1.f - width));
+                x += edge * (.028f * (furrows - .5f) - (.008f + .013f * offset) * ridge);
+            }
             Vec3 center = a + (b - a) * t + up * (sinf(t * pi) * bend);
-            return center + radial * rBase;
+            if (firewood) {
+                float rim = std::abs(2.f * t - 1.f);
+                float chip = .009f * sinf(angle * 5.f + knotPhase + t)
+                           + .006f * sinf(angle * 9.f - t * 3.f - knotPhase);
+                center = center + axis * (chip * rim * rim * rim);
+            }
+            return center + side * x + up * y;
         };
 
-        auto ringPoint = [&](int seg, int i, float& outU, float& outV, Vec3& outNorm) -> Vec3 {
+        auto ringPoint = [&](int seg, int i, bool split, float& outU, float& outV, Vec3& outNorm) -> Vec3 {
             float t = float(seg) / float(segs);
             float u = float(i) / float(sides);
-            // Surface derivatives include taper, bend and displaced bark ridges.
-            Vec3 du = surface(t, u + .0005f) - surface(t, u - .0005f);
-            Vec3 dt = surface(t + .0005f, u) - surface(t - .0005f, u);
-            outU = u;
+            Vec3 du = surface(t, u + .001f, split) - surface(t, u - .001f, split);
+            Vec3 dt = surface(t + .001f, u, split) - surface(t - .001f, u, split);
+            Vec3 position = surface(t, u, split);
+            outU = split ? Dot(position - (a + (b - a) * t), up) : u;
             outV = t * length;
             outNorm = Normalize(Cross(Normalize(du), Normalize(dt)));
-            return surface(t, u);
+            return position;
         };
 
         for (int seg = 0; seg < segs; ++seg) {
             for (int i = 0; i < sides; ++i) {
                 int iNext = (i + 1) % sides;
+                bool cut = firewood && i >= splitStart && i < splitEnd;
                 float u0, v0, u1, v1, u2, v2, u3, v3;
                 Vec3 n0, n1, n2, n3;
-                Vec3 p0 = ringPoint(seg, i, u0, v0, n0);
-                Vec3 p1 = ringPoint(seg, iNext, u1, v1, n1);
-                Vec3 p2 = ringPoint(seg + 1, i, u2, v2, n2);
-                Vec3 p3 = ringPoint(seg + 1, iNext, u3, v3, n3);
+                Vec3 p0 = ringPoint(seg, i, cut, u0, v0, n0);
+                Vec3 p1 = ringPoint(seg, iNext, cut, u1, v1, n1);
+                Vec3 p2 = ringPoint(seg + 1, i, cut, u2, v2, n2);
+                Vec3 p3 = ringPoint(seg + 1, iNext, cut, u3, v3, n3);
                 if (iNext == 0) { u1 = 1.f; u3 = 1.f; }
-                bool cut = mat == Firewood && cosf((u0 + .5f / sides) * 2.f * pi) < -.38f;
                 int surfaceMat = cut ? SplitWood : mat;
-                if (cut) n0 = n1 = n2 = n3 = side * -1.f;
                 Vertex vp0 = vert(p0, n0, surfaceMat, offset, u0, v0);
                 Vertex vp1 = vert(p1, n1, surfaceMat, offset, u1, v1);
                 Vertex vp2 = vert(p2, n2, surfaceMat, offset, u2, v2);
                 Vertex vp3 = vert(p3, n3, surfaceMat, offset, u3, v3);
-                tri(vp0, vp1, vp2);
-                tri(vp1, vp3, vp2);
+                auto emitFace = [&](Vertex left, Vertex middle, Vertex right) {
+                    if (cut) {
+                        Vec3 face = Normalize(Cross(middle.position - left.position, right.position - left.position));
+                        for (Vertex* corner : {&left, &middle, &right}) {
+                            float facing = Dot(corner->normal, face);
+                            if (facing < .12f)
+                                corner->normal = Normalize(corner->normal + face * (.12f - facing));
+                        }
+                    }
+                    tri(left, middle, right);
+                };
+                emitFace(vp0, vp1, vp2);
+                emitFace(vp1, vp3, vp2);
 
-                if (mat == Firewood && seg == 0) {
-                    tri(vert(a, axis * -1.f, EndGrain, offset, .5f, .5f),
-                        vert(p1, axis * -1.f, EndGrain, offset, .5f + .5f * Dot(p1 - a, side) / radius, .5f + .5f * Dot(p1 - a, up) / radius),
-                        vert(p0, axis * -1.f, EndGrain, offset, .5f + .5f * Dot(p0 - a, side) / radius, .5f + .5f * Dot(p0 - a, up) / radius));
-                }
-                if (mat == Firewood && seg == segs - 1) {
-                    tri(vert(b, axis, EndGrain, offset, .5f, .5f),
-                        vert(p2, axis, EndGrain, offset, .5f + .5f * Dot(p2 - b, side) / endRadius, .5f + .5f * Dot(p2 - b, up) / endRadius),
-                        vert(p3, axis, EndGrain, offset, .5f + .5f * Dot(p3 - b, side) / endRadius, .5f + .5f * Dot(p3 - b, up) / endRadius));
-                }
+                auto cap = [&](Vec3 center, Vec3 left, Vec3 right, Vec3 outward, float endSize) {
+                    Vec3 face = Normalize(Cross(left - center, right - center));
+                    Vec3 normal = Normalize(outward + face * .34f);
+                    auto point = [&](Vec3 p) {
+                        Vec3 delta = (p - center) / endSize;
+                        return vert(p, normal, EndGrain, offset,
+                                    .5f + .5f * Dot(delta, side), .5f + .5f * Dot(delta, up));
+                    };
+                    tri(point(center), point(left), point(right));
+                };
+                if (firewood && seg == 0) cap(a, p1, p0, axis * -1.f, radius);
+                if (firewood && seg == segs - 1) cap(b, p2, p3, axis, endRadius);
             }
         }
     }
@@ -499,8 +551,31 @@ struct Builder {
             float angle = float(index) * 2.3999632f + .48f;
             float cs = cosf(angle), sn = sinf(angle);
             auto rotate = [&](Vec3 p) { return Vec3{p.x * cs - p.z * sn, p.y, p.x * sn + p.z * cs}; };
-            Vec3 anchor{x, y - .07f * scale, z};
-            for (const auto& point : scannedRocks[index % scannedRocks.size()]) {
+            const auto& scan = scannedRocks[index % scannedRocks.size()];
+            // Sample the underside by footprint area so dense scan patches
+            // can't dominate where the boulder contacts the uneven soil.
+            constexpr int supportSize = 24;
+            std::array<Vec3, supportSize * supportSize> underside{};
+            for (auto& sample : underside) sample.y = std::numeric_limits<float>::infinity();
+            for (const auto& point : scan) {
+                Vec3 local = point.position;
+                int i = std::min(int(std::clamp(local.x + .5f, 0.f, 1.f) * supportSize), supportSize - 1);
+                int j = std::min(int(std::clamp(local.z + .5f, 0.f, 1.f) * supportSize), supportSize - 1);
+                auto& sample = underside[j * supportSize + i];
+                if (local.y < sample.y) sample = local;
+            }
+            std::vector<float> contactHeights;
+            contactHeights.reserve(underside.size());
+            for (auto local : underside) {
+                if (!std::isfinite(local.y)) continue;
+                Vec3 p = rotate(local) * scale;
+                contactHeights.push_back(groundHeight(x + p.x, z + p.z) - p.y);
+            }
+            auto support = contactHeights.begin() + contactHeights.size() / 4;
+            std::nth_element(contactHeights.begin(), support, contactHeights.end());
+            float seat = std::clamp(*support - .009f * scale, y - .18f * scale, y - .055f * scale);
+            Vec3 anchor{x, seat, z};
+            for (const auto& point : scan) {
                 v.push_back(vert(anchor + rotate(point.position) * scale, rotate(point.normal),
                                  MossRock, 1.f, point.u, point.v));
             }
@@ -691,8 +766,103 @@ struct Builder {
         }
     }
 
+    template <size_t Rows, size_t Columns, typename Surface, typename HeightUV>
+    void plantRibbon(const std::array<float, Rows>& stations, const std::array<float, Columns>& lanes,
+                     int material, float tint, Surface surface, HeightUV heightUV) {
+        std::array<std::array<Vec3, Columns>, Rows> positions{};
+        std::array<std::array<Vertex, Columns>, Rows> mesh{};
+        for (size_t i = 0; i < Rows; ++i)
+            for (size_t j = 0; j < Columns; ++j)
+                positions[i][j] = surface(stations[i], lanes[j]);
+        for (size_t i = 0; i < Rows; ++i) {
+            for (size_t j = 0; j < Columns; ++j) {
+                Vec3 along = positions[std::min(i + 1, Rows - 1)][j] - positions[i > 0 ? i - 1 : 0][j];
+                Vec3 across = positions[i][std::min(j + 1, Columns - 1)] - positions[i][j > 0 ? j - 1 : 0];
+                Vec3 p = positions[i][j];
+                Vec3 normal = Normalize(Cross(Normalize(across), Normalize(along)));
+                mesh[i][j] = vert(p, normal, material, tint, .5f + .5f * lanes[j], heightUV(stations[i], p));
+            }
+        }
+        for (size_t i = 1; i < Rows; ++i) {
+            for (size_t j = 1; j < Columns; ++j) {
+                tri(mesh[i - 1][j - 1], mesh[i - 1][j], mesh[i][j - 1]);
+                tri(mesh[i][j - 1], mesh[i - 1][j], mesh[i][j]);
+            }
+        }
+    }
+
+    template <typename HeightUV>
+    void flowerStalk(Vec3 base, Vec3 tip, Vec3 bend, float radius, float hue, HeightUV heightUV) {
+        Vec3 axis = Normalize(tip - base);
+        Vec3 side = Normalize(Cross(axis, {1.f, 0.f, 0.f}));
+        Vec3 front = Cross(axis, side);
+        constexpr int rings = 4, sides = 7;
+        auto stalk = [&](int i, int j) {
+            float t = float(i) / rings, phase = float(j) * (2.f * pi / sides);
+            Vec3 n = side * cosf(phase) + front * sinf(phase);
+            Vec3 p = base + (tip - base) * t + bend * (4.f * t * (1.f - t)) + n * (radius * (1.f - .54f * t));
+            return vert(p, n, ForbStem, hue, float(j) / sides, heightUV(t, p));
+        };
+        for (int i = 0; i < rings; ++i) {
+            for (int j = 0; j < sides; ++j) {
+                Vertex a = stalk(i, j), b = stalk(i, j + 1), c = stalk(i + 1, j), d = stalk(i + 1, j + 1);
+                tri(a, b, c);
+                tri(c, b, d);
+            }
+        }
+    }
+
+    void flowerDisc(Vec3 center, Vec3 face, Vec3 axis, Vec3 side, float radius, float angle, float hue) {
+        auto height = [&](float r) { return radius * (.36f * (1.f - r * r)); };
+        auto disk = [&](float r, float a) {
+            Vec3 radial = axis * cosf(a) + side * sinf(a);
+            Vec3 p = center + radial * (r * radius) + face * height(r);
+            return vert(p, Normalize(face + radial * (.72f * r)), FlowerDisk, .17f + .14f * r, r, 1.f);
+        };
+        constexpr int sectors = 22;
+        for (int j = 0; j < sectors; ++j) {
+            float a = angle + j * (2.f * pi / sectors), b = a + 2.f * pi / sectors;
+            tri(disk(0.f, a), disk(.54f, b), disk(.54f, a));
+            tri(disk(.54f, a), disk(.54f, b), disk(1.f, a));
+            tri(disk(1.f, a), disk(.54f, b), disk(1.f, b));
+        }
+        // Golden-angle distribution follows the layered packing in a composite flower head.
+        const int florets = int(73.f + hue * 42.f);
+        for (int i = 0; i < florets; ++i) {
+            float r = sqrtf((float(i) + .48f) / florets) * .96f;
+            float phase = angle + 2.3999632f * i;
+            Vec3 radial = axis * cosf(phase) + side * sinf(phase);
+            Vec3 origin = center + radial * (r * radius) + face * height(r);
+            Vec3 tubeAxis = Normalize(face + radial * (.31f * r));
+            Vec3 tubeSide = Normalize(Cross(tubeAxis, axis)), tubeFront = Cross(tubeAxis, tubeSide);
+            float variation = .5f + .5f * sinf(16.19f * float(i) + angle);
+            float length = radius * (.12f + .10f * variation + .03f * r);
+            float width = radius * (.068f + .029f * variation);
+            auto tube = [&](int sideIndex, bool lip) {
+                float spin = phase + float(sideIndex) * (2.f * pi / 5.f);
+                Vec3 n = tubeSide * cosf(spin) + tubeFront * sinf(spin);
+                Vec3 p = origin + tubeAxis * (lip ? length : -length * .23f) + n * (width * (lip ? 1.f : .66f));
+                float pigment = lip ? .56f + .34f * variation : .24f + .24f * variation;
+                return vert(p, Normalize(n + tubeAxis * (lip ? .62f : .08f)), FlowerDisk, pigment, .5f, 1.f);
+            };
+            Vertex throat = vert(origin + tubeAxis * (length * .68f), tubeAxis, FlowerDisk, .12f, .5f, 1.f);
+            for (int j = 0; j < 5; ++j) {
+                Vertex a = tube(j, false), b = tube(j + 1, false), c = tube(j, true), d = tube(j + 1, true);
+                tri(a, b, c);
+                tri(c, b, d);
+                tri(c, d, throat);
+            }
+        }
+    }
+
     void wildflowers() {
         const Vec3 up{0.f, 1.f, 0.f};
+        constexpr std::array<float, 9> leafStations{0.f, .10f, .24f, .41f, .59f, .74f, .86f, .95f, 1.f};
+        constexpr std::array<float, 7> leafLanes{-1.f, -.61f, -.23f, 0.f, .23f, .61f, 1.f};
+        constexpr std::array<float, 7> petalStations{0.f, .19f, .41f, .64f, .82f, .94f, 1.f};
+        constexpr std::array<float, 9> petalLanes{-1.f, -.75f, -.50f, -.30f, 0.f, .30f, .50f, .75f, 1.f};
+        constexpr std::array<float, 4> bractStations{0.f, .36f, .72f, 1.f};
+        constexpr std::array<float, 3> bractLanes{-1.f, 0.f, 1.f};
         const Vec3 patches[] = {{-2.29f, 0.f, -3.22f}, {2.42f, 0.f, -3.52f}, {-2.86f, 0.f, -.94f},
                                 {3.24f, 0.f, -.48f}, {-3.28f, 0.f, 2.7f}, {2.74f, 0.f, 4.2f},
                                 {-4.20f, 0.f, 6.2f}, {1.18f, 0.f, 8.9f}, {4.6f, 0.f, 7.3f}};
@@ -705,65 +875,72 @@ struct Builder {
                 Vec3 root{x, groundHeight(x, z) - .012f, z};
                 float size = random(.77f, 1.22f), hue = random(.16f, .78f);
                 float stemHeight = size * random(.24f, .39f);
-                auto leaf = [&](Vec3 p, Vec3 n, float u) {
-                    return vert(p, n, ForbLeaf, hue, u, std::clamp((p.y - root.y) / stemHeight, 0.f, 1.f));
+                auto heightUV = [&](float, Vec3 p) {
+                    return std::clamp((p.y - root.y) / stemHeight, 0.f, 1.f);
                 };
+                auto flowerUV = [](float t, Vec3) { return 1.f + t; };
 
-                // Basal arrow-shaped leaves. The two lobes point back towards the petiole.
                 for (int j = 0; j < 5; ++j) {
                     float heading = angle + j * 1.256637f + random(-.27f, .27f);
-                    Vec3 dir{cosf(heading), 0.f, sinf(heading)}, side{-dir.z, 0.f, dir.x};
-                    float len = size * random(.096f, .174f);
-                    Vec3 joint = root + dir * (len * .34f) + up * (len * .43f);
-                    Vec3 rib = joint + dir * (len * .38f) + up * (len * .29f);
-                    Vec3 tip = joint + dir * len + up * (len * random(.13f, .47f));
-                    Vec3 n = Normalize(up - dir * .42f);
-                    tri(leaf(root - side * .003f, n, .15f), leaf(root + side * .003f, n, .85f), leaf(joint, n, .5f));
-                    for (float sign : {-1.f, 1.f}) {
-                        Vec3 lobe = joint - dir * (len * .22f) + side * (len * .26f * sign) - up * (len * .06f);
-                        Vec3 shoulder = rib + side * (len * .27f * sign) - up * (len * .10f);
-                        Vec3 tilted = Normalize(n + side * (.36f * sign));
-                        float edgeU = sign < 0.f ? .0f : 1.f;
-                        tri(leaf(joint, tilted, .5f), leaf(lobe, tilted, edgeU), leaf(rib, tilted, .5f));
-                        tri(leaf(lobe, tilted, edgeU), leaf(shoulder, tilted, edgeU), leaf(rib, tilted, .5f));
-                        tri(leaf(rib, tilted, .5f), leaf(shoulder, tilted, edgeU), leaf(tip, tilted, .5f));
-                    }
+                    Vec3 dir{cosf(heading), 0.f, sinf(heading)}, across{-dir.z, 0.f, dir.x};
+                    float length = size * random(.096f, .174f), lift = random(.13f, .47f);
+                    Vec3 joint = root + dir * (length * .39f) + up * (length * .51f);
+                    flowerStalk(root, joint, up * .007f, size * .0022f, hue, heightUV);
+                    auto blade = [&](float t, float u) {
+                        // The basal lobes turn back on either side of the petiole notch.
+                        float edge = u * u;
+                        float setback = edge * (.30f * expf(-6.2f * t));
+                        float width = (.72f + .72f * smooth(0.f, .25f, t)) * powf(std::max(.002f, 1.f - t), .76f);
+                        float ripple = sinf(heading + 16.f * t + u * 3.f) * edge;
+                        float arch = lift * t + .20f * sinf(pi * t);
+                        float fold = (.107f * sinf(pi * (.19f + .81f * t)) + .03f * ripple) * edge;
+                        return joint + (dir * (t - setback) + across * (u * width * .32f + .04f * t * t)
+                                       + up * (arch - fold - .21f * setback)) * length;
+                    };
+                    plantRibbon(leafStations, leafLanes, ForbLeaf, hue, blade, heightUV);
                 }
 
                 Vec3 direction{cosf(angle), 0.f, sinf(angle)};
                 Vec3 side{-direction.z, 0.f, direction.x};
                 Vec3 stemTop = root + up * stemHeight + direction * (stemHeight * .20f);
-                Vec3 stemMid = (root + stemTop) * .5f - direction * .023f;
-                for (Vec3 width : {side * .0031f, direction * .0025f}) {
-                    auto strip = [&](Vec3 a, Vec3 b) {
-                        tri(leaf(a - width, side, 0.f), leaf(a + width, side, 1.f), leaf(b - width, side, 0.f));
-                        tri(leaf(b - width, side, 0.f), leaf(a + width, side, 1.f), leaf(b + width, side, 1.f));
-                    };
-                    strip(root, stemMid);
-                    strip(stemMid, stemTop);
-                }
+                flowerStalk(root, stemTop, direction * -.023f, size * .0031f, hue, heightUV);
 
                 Vec3 face = Normalize(up + direction * random(.28f, .73f));
                 Vec3 axis = Cross(face, side);
                 float centerRadius = size * random(.011f, .018f);
-                Vec3 crown = stemTop + face * .007f;
                 int rays = int(random(12.f, 18.f));
-                auto disk = [&](Vec3 p, float u, float grain) { return vert(p, face, FlowerDisk, grain, u, 1.f); };
+                flowerDisc(stemTop, face, axis, side, centerRadius, angle, hue);
                 for (int k = 0; k < rays; ++k) {
-                    float phase = angle + 2.f * pi * float(k) / rays;
-                    float next = phase + 2.f * pi / rays;
-                    Vec3 ray = axis * cosf(phase) + side * sinf(phase);
-                    Vec3 rayNext = axis * cosf(next) + side * sinf(next);
-                    Vec3 across = Cross(ray, face);
-                    Vec3 rim = stemTop + ray * centerRadius, rimNext = stemTop + rayNext * centerRadius;
                     float grain = random();
-                    tri(disk(rim, 0.f, grain), disk(rimNext, 1.f, grain), disk(crown, .5f, grain));
+                    float phase = angle + 2.f * pi * (float(k) + .18f * (grain - .5f)) / rays;
+                    Vec3 ray = axis * cosf(phase) + side * sinf(phase);
+                    Vec3 across = Cross(ray, face);
                     float length = size * random(.027f, .050f), width = length * random(.15f, .24f);
-                    Vec3 shoulder = rim + ray * (length * .59f) + face * (length * .13f);
-                    Vec3 end = rim + ray * length + face * (length * random(-.16f, .15f));
-                    auto petal = [&](Vec3 p, float u) { return vert(p, Normalize(face + ray * .18f), Petal, hue, u, 1.f); };
-                    tri(petal(rim, .5f), petal(shoulder + across * width, 1.f), petal(shoulder - across * width, 0.f));
-                    tri(petal(shoulder - across * width, 0.f), petal(shoulder + across * width, 1.f), petal(end, .5f));
+                    float tipLift = random(-.24f, .13f);
+                    auto petal = [&](float t, float u) {
+                        float edge = u * u;
+                        float notch = 1.f - smooth(.015f, .20f, fabsf(fabsf(u) - .30f));
+                        float tip = smooth(.63f, 1.f, t);
+                        float span = (.29f + .71f * smooth(0.f, .51f, t)) * (1.f - .26f * tip);
+                        float forward = t - tip * (.086f * edge * edge + .035f * notch);
+                        float cup = sinf(pi * t) * (.12f * edge + .068f);
+                        float twist = (grain - .5f) * (u * .17f + .18f) * t * t;
+                        return stemTop + ray * (centerRadius * .84f + length * forward)
+                               + across * (width * (u * span + twist))
+                               + face * (length * (cup + tipLift * t * t * t + twist * .35f));
+                    };
+                    plantRibbon(petalStations, petalLanes, Petal, .77f * hue + .23f * grain, petal, flowerUV);
+
+                    auto bract = [&](float t, float u) {
+                        float spread = centerRadius * (.31f + .91f * t);
+                        float skirt = centerRadius * (-.64f + .64f * t - .24f * t * t);
+                        float taper = (.04f + .25f * sinf(pi * t)) * centerRadius;
+                        return stemTop + ray * spread + across * (u * taper)
+                               + face * (skirt + taper * .35f * (1.f - u * u));
+                    };
+                    // On the underside, reverse the lane orientation to face away from the crown.
+                    auto bractUnderside = [&](float t, float u) { return bract(t, -u); };
+                    plantRibbon(bractStations, bractLanes, ForbStem, hue, bractUnderside, heightUV);
                 }
             }
         }
@@ -977,6 +1154,118 @@ struct Builder {
             }
         }
     }
+
+    void sagebrush(float x, float z, float height, bool close) {
+        size_t first = v.size();
+        Vec3 root{x, groundHeight(x, z) - .055f, z};
+        const Vec3 up{0.f, 1.f, 0.f};
+        const float hue = random();
+        const float rotation = random(0.f, 2.f * pi);
+        const float spread = height * random(.78f, 1.28f);
+        int limbs = close ? 12 : 7;
+
+        for (int limb = 0; limb < limbs; ++limb) {
+            float angle = rotation + limb * 2.3999632f + random(-.33f, .33f);
+            Vec3 radial{cosf(angle), 0.f, sinf(angle)};
+            Vec3 across{-radial.z, 0.f, radial.x};
+            float reach = random(.38f, 1.f);
+            Vec3 knee = root + radial * (spread * reach * .42f) + up * (height * .38f);
+            Vec3 tip = root + radial * (spread * reach) + up * (height * random(.57f, .99f));
+            log(root, knee, height * .016f, height * .008f, SageStem, close ? 6 : 4);
+            log(knee, tip, height * .008f, height * .002f, SageStem, close ? 5 : 4);
+
+            for (int fork = 0; fork < (close ? 5 : 3); ++fork) {
+                float start = .15f + .15f * fork + random(0.f, .12f);
+                float side = (fork % 2 == 0) ? -1.f : 1.f;
+                Vec3 base = knee + (tip - knee) * start;
+                Vec3 direction = Normalize(radial * random(.25f, .68f) + up * random(.65f, 1.f)
+                                         + across * (side * random(.25f, .8f)));
+                Vec3 end = base + direction * (height * random(.16f, .31f));
+                if (close)
+                    log(base, end, height * .0048f, height * .0014f, SageStem, 4);
+
+                Vec3 leafAxis = Normalize(Cross(direction, radial));
+                Vec3 leafUp = Cross(direction, leafAxis);
+                int leaves = close ? 13 : 10;
+                float phase = random(0.f, 2.f * pi);
+                for (int j = 0; j < leaves; ++j) {
+                    float t = .23f + .77f * powf((j + random(.05f, .95f)) / leaves, .83f);
+                    float spin = phase + j * 2.3999632f;
+                    Vec3 outward = leafAxis * cosf(spin) + leafUp * sinf(spin);
+                    Vec3 along = Normalize(direction + outward * random(.48f, 1.38f));
+                    Vec3 edgeAxis = Normalize(Cross(direction, outward));
+                    Vec3 n = Normalize(Cross(edgeAxis, along));
+                    float length = random(.022f, .045f) * (close ? 1.f : 1.55f);
+                    float width = length * random(.20f, .34f);
+                    float color = std::clamp(hue * .41f + t * .29f + random(.04f, .33f), 0.f, 1.f);
+                    Vec3 stem = base + (end - base) * t;
+                    Vec3 shoulder = stem + along * (length * .67f);
+                    Vec3 keel = shoulder + n * (.18f * width);
+                    auto leaf = [&](Vec3 p, float u, float tipness) { return vert(p, n, SageLeaf, color, u, tipness); };
+                    Vertex foot = leaf(stem, .5f, 0.f);
+                    Vertex left = leaf(shoulder - edgeAxis * width, 0.f, .67f);
+                    Vertex right = leaf(shoulder + edgeAxis * width, 1.f, .67f);
+                    Vertex rib = leaf(keel, .5f, .67f);
+                    Vertex point = leaf(stem + along * length, .5f, 1.f);
+                    tri(foot, rib, left);
+                    tri(foot, right, rib);
+                    if (close) {
+                        // Sagebrush's small, broad tips usually divide into three lobes.
+                        Vertex leftTip = leaf(shoulder + along * (.24f * length) - edgeAxis * (.82f * width), .08f, .91f);
+                        Vertex rightTip = leaf(shoulder + along * (.21f * length) + edgeAxis * (.87f * width), .93f, .88f);
+                        Vertex leftNotch = leaf(shoulder + along * (.17f * length) - edgeAxis * (.51f * width), .24f, .84f);
+                        Vertex rightNotch = leaf(shoulder + along * (.16f * length) + edgeAxis * (.47f * width), .73f, .83f);
+                        tri(rib, leftTip, left);
+                        tri(rib, leftNotch, leftTip);
+                        tri(rib, point, leftNotch);
+                        tri(rib, rightNotch, point);
+                        tri(rib, rightTip, rightNotch);
+                        tri(rib, right, rightTip);
+                    } else {
+                        tri(rib, point, left);
+                        tri(rib, right, point);
+                    }
+                }
+            }
+        }
+        trees.push_back({first, v.size(), root, height * 1.34f});
+    }
+
+    void understory() {
+        const size_t conifers = trees.size();
+        constexpr float spacing = 2.65f;
+        for (float z0 = -37.f; z0 < 61.f; z0 += spacing) {
+            for (float x0 = -49.f; x0 < 49.f; x0 += spacing) {
+                float x = x0 + random(.1f, 2.55f), z = z0 + random(.1f, 2.55f);
+                float radius = hypotf(x, z);
+                if (radius < 5.7f || radius > 65.f) continue;
+                float habitat = .62f * noise(x * .085f - 1.3f, z * .085f + 7.2f) +
+                                .38f * noise(x * .35f + 2.8f, z * .35f - 6.1f);
+                float patch = smooth(.42f, .74f, habitat);
+                if (random() > .085f + .54f * patch) continue;
+                float nearest = 100.f;
+                for (size_t i = 0; i < conifers; ++i) {
+                    float dx = x - trees[i].root.x, dz = z - trees[i].root.z;
+                    nearest = std::min(nearest, dx * dx + dz * dz);
+                }
+                // Shrubs gather around sunny forest shoulders and occur in
+                // smaller patches farther out in the meadow.
+                float fringe = smooth(.55f, 5.f, nearest) * (1.f - .61f * smooth(15.f, 105.f, nearest));
+                float cover = meadowCover(x, z);
+                if (random() > fringe * (.54f + .46f * cover)) continue;
+                float size = random(.29f, .68f) * (.80f + .38f * patch);
+                sagebrush(x, z, size, radius < 19.f);
+                if (radius > 10.f && patch > .62f) {
+                    float angle = random(0.f, 2.f * pi);
+                    sagebrush(x + .92f * cosf(angle), z + .92f * sinf(angle), size * random(.47f, .71f),
+                              radius < 19.f);
+                }
+            }
+        }
+        sagebrush(-3.68f, 2.72f, .58f, true);
+        sagebrush( 4.06f, 2.64f, .67f, true);
+        sagebrush( 5.10f, 3.45f, .43f, true);
+    }
 };
 }
 
@@ -1116,6 +1405,7 @@ std::vector<Vertex> makeLandscape(size_t& shadowVertices, const std::filesystem:
     b.meadow();
     b.wildflowers();
     b.forest(loadFirs(saplings), loadFirs(matureFirs), surface);
+    b.understory();
     trees = std::move(b.trees);
     return std::move(b.v);
 }

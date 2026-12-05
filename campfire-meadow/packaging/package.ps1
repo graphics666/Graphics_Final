@@ -27,9 +27,18 @@ if (Test-Path $crt) {
 }
 
 Copy-Item (Join-Path $PSScriptRoot 'RUN.txt') $stamp
-Copy-Item (Join-Path $root 'previews\weather-matrix.jpg') (Join-Path $stamp 'preview-weather-matrix.jpg')
-Copy-Item (Join-Path $root 'previews\teton-terrain-comparison.jpg') (Join-Path $stamp 'preview-terrain.jpg')
-Copy-Item (Join-Path $root 'previews\rain-reflections.jpg') (Join-Path $stamp 'preview-rain.jpg')
+$previewNames = @{
+    'twilight-lighting-comparison.jpg' = 'preview-twilight.jpg'
+    'weather-matrix.jpg' = 'preview-weather-matrix.jpg'
+    'teton-terrain-comparison.jpg' = 'preview-terrain.jpg'
+    'rain-reflections.jpg' = 'preview-rain.jpg'
+}
+foreach ($name in $previewNames.Keys) {
+    $preview = Join-Path $root "previews\$name"
+    if (Test-Path -LiteralPath $preview -PathType Leaf) {
+        Copy-Item -LiteralPath $preview -Destination (Join-Path $stamp $previewNames[$name])
+    }
+}
 
 $zip = Join-Path $OutDir 'CampfireMeadow-win64.zip'
 if (Test-Path $zip) { Remove-Item $zip -Force }

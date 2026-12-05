@@ -33,7 +33,15 @@ def bake(source: Path, output: Path, preset: str) -> None:
     elevation = (.5 - (y + .5) / h) * np.pi
     light = np.array([np.cos(elevation) * np.cos(azimuth), np.sin(elevation),
                       np.cos(elevation) * np.sin(azimuth)])
-    exposure = {"day": .80, "sunset": .27, "night": .030, "storm": .54}[preset]
+    if preset == "dusk":
+        # Retain the photographed pink horizon with a cooler upper sky. Apply
+        # the grade before integration so surfaces and reflections see it too.
+        altitude = np.abs(np.cos((np.arange(h) + .5) * np.pi / h))
+        height = np.clip((altitude - .055) / .39, 0.0, 1.0)
+        height = (height * height * (3.0 - 2.0 * height))[:, None, None]
+        image = image * (np.array([1.06, .96, .98]) * (1.0 - height)
+                         + np.array([.69, .88, 1.13]) * height)
+    exposure = {"day": .80, "sunset": .27, "night": .030, "storm": .54, "dusk": .096}[preset]
     output.mkdir(exist_ok=True, parents=True)
     write_texture(output / f"{preset}-sky.hdrtex", np.clip(image * exposure, 0, 18), azimuth, elevation)
 
@@ -41,7 +49,7 @@ def bake(source: Path, output: Path, preset: str) -> None:
     # separately as a shadowed directional light.
     capture_dirs = directions(64, 128).reshape(-1, 3)
     sky = cv2.resize(np.minimum(image, 5.0), (128, 64), interpolation=cv2.INTER_AREA).reshape(-1, 3)
-    if preset != "storm":
+    if preset not in ("storm", "dusk"):
         sky[capture_dirs @ light > np.cos(np.deg2rad(3.0))] = np.median(sky, axis=0)
     sin_theta = np.sqrt(np.maximum(0, 1 - capture_dirs[:, 1] ** 2))
     solid_angle = sin_theta * (2 * np.pi / 128) * (np.pi / 64)
@@ -55,6 +63,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--preset", choices=("day", "sunset", "night", "storm"), required=True)
+    parser.add_argument("--preset", choices=("day", "sunset", "night", "storm", "dusk"), required=True)
     args = parser.parse_args()
     bake(args.source, args.output, args.preset)

@@ -26,11 +26,12 @@ void main() {
         float h = clamp((position.y - trunk.y) / trunk.w, 0.0, 1.0);
         float weather = clamp((windStrength - 1.0) / 4.5, 0.0, 1.0);
         float phase = dot(trunk.xz, vec2(.08, .05));
-        float bend = sin(clockTime * (1.44 + .65 * weather) - phase)
+        float bend = sin(clockTime * 1.58 - phase)
                    + .26 * sin(clockTime * 3.8 + 2.7 * phase);
         vec2 downwind = vec2(.89, .46);
         vec2 crosswind = vec2(-.46, .89);
-        vec2 tilt = downwind * ((.009 + .052 * weather) * bend + .017 * weather)
+        float stemFlex = material == 25 || material == 26 ? 1.65 : 1.0;
+        vec2 tilt = downwind * ((.009 + .052 * weather) * bend + .017 * weather) * stemFlex
                   + crosswind * .021 * weather * sin(clockTime * 1.7 - phase * 1.4);
         p.xz += tilt * trunk.w * h * h;
         n.y -= dot(n.xz, tilt) * 2.0 * h;
@@ -39,7 +40,7 @@ void main() {
             float reach = length(radial);
             float flex = smoothstep(.016, .18, reach);
             float branchPhase = phase + 5.0 * h + dot(radial, vec2(8.5, -5.4));
-            float gust = sin(clockTime * (2.05 + .59 * weather) - branchPhase)
+            float gust = sin(clockTime * 2.28 - branchPhase)
                        + .25 * sin(clockTime * 4.04 + branchPhase * 1.3);
             float bend = (.007 + .034 * weather) * gust * flex;
             p.xz += trunk.w * bend * (downwind + .25 * crosswind);
@@ -48,17 +49,28 @@ void main() {
             if (material == 21)
                 p += n * (.003 + .005 * weather) * flex * sin(clockTime * 7.8 + dot(position, vec3(7.0, 5.0, 8.0)));
         }
+        if (material == 26)
+            p += n * (.002 + .003 * weather) * uv.y * sin(clockTime * 7.2 + phase + 12.0 * tint);
         n = normalize(n);
     }
-    if (material == 1 || material == 8 || (material >= 15 && material <= 17)) {
+    if (material == 1 || material == 8) {
         float gust = sin(.45 * p.z + .32 * p.x + clockTime * 1.15)
                    + .45 * sin(1.35 * p.x - .85 * p.z + clockTime * 2.05)
                    + .22 * sin(2.9 * p.z + clockTime * 3.1 + tint * 6.28);
-        float bend = uv.y * uv.y * (material >= 15 ? .57 : 1.0);
+        float bend = uv.y * uv.y;
         p.xz += vec2(.020, .009) * (gust + (windStrength - 1.0) * .25) * bend * windStrength;
         p.y  -= .006 * abs(gust) * bend * windStrength;
+    } else if ((material >= 15 && material <= 17) || material == 27) {
+        // The stalk, bracts and composite flower head follow the same gust.
+        // Pigment variation must not move individual florets away from the disk.
+        float h = clamp(uv.y, 0.0, 1.0);
+        float gust = sin(.45 * p.z + .32 * p.x + clockTime * 1.15)
+                   + .41 * sin(1.35 * p.x - .85 * p.z + clockTime * 2.05);
+        float bend = h * h * windStrength;
+        p.xz += vec2(.012, .0055) * (gust + (windStrength - 1.0) * .23) * bend;
+        p.y  -= .0032 * abs(gust) * bend;
     } else if (material == 2 || material == 14) {
-        float breeze = sin(.52 * p.x + .31 * p.z + clockTime * (.85 + .55 * windStrength));
+        float breeze = sin(.52 * p.x + .31 * p.z + clockTime * 1.65);
         p.xz += vec2(.014, .008) * breeze * (material == 14 ? .46 : uv.y) * windStrength;
     }
     worldPos = p;

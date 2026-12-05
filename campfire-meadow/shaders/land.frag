@@ -24,6 +24,8 @@ layout(binding=15) uniform sampler2D fireLights;
 uniform vec3 eye,moonDirection;
 uniform float clockTime;
 uniform vec3 skyWeights, skyAngles, directLight, shadowDirection;
+uniform vec3 duskSky, stormTint, sunDirection;
+uniform vec3 cloudShadow;
 uniform vec2 skyWeather;
 uniform float hearthGlow, surfaceWetness, meadowCoverSpan, mountainMapSpan;
 uniform bool prefilteredSky, mappedMountain;
@@ -39,24 +41,27 @@ vec3 sampleSkyLighting(vec3 direction, bool specular, float roughness) {
     float azimuth = atan(direction.z, direction.x) / (2.0 * PI) + .5;
     float elevation = acos(clamp(direction.y, -1.0, 1.0)) / PI;
     float level = prefilteredSky ? (specular ? roughness * 5.0 : 1.0) : 0.0;
-    float firstLayer = specular && prefilteredSky ? 4.0 : 0.0;
+    float firstLayer = specular && prefilteredSky ? 5.0 : 0.0;
     vec3 clear = vec3(0.0);
     if (skyWeather.x < 1.0) {
         for (int i = 0; i < 3; ++i) {
             if (skyWeights[i] > .001) {
                 vec3 coord = vec3(azimuth + skyAngles[i] / (2.0 * PI), elevation, firstLayer + float(i));
                 vec3 layer = textureLod(skyLighting, coord, level).rgb;
-                if (i == 1)
+                if (i == 1) {
                     layer *= mix(vec3(1.31, .87, .66), vec3(.92, .94, 1.0), smoothstep(.12, .86, direction.y));
+                    if (duskSky.x > .001) {
+                        vec3 dusk = textureLod(skyLighting, vec3(azimuth + duskSky.y / (2.0 * PI),
+                                                               elevation, firstLayer + 4.0), level).rgb;
+                        layer = mix(layer, dusk, duskSky.x);
+                    }
+                }
                 clear += layer * skyWeights[i];
             }
         }
     }
     if (skyWeather.x <= 0.0) return clear;
     vec3 storm = textureLod(skyLighting, vec3(azimuth, elevation, firstLayer + 3.0), level).rgb;
-    vec3 stormTint = skyWeights.x * vec3(.92, .97, 1.0)
-                   + skyWeights.y * vec3(.55, .41, .33)
-                   + skyWeights.z * vec3(.035, .041, .062);
     return mix(clear, storm * stormTint * (1.0 - .26 * skyWeather.y), skyWeather.x);
 }
 
@@ -102,12 +107,7 @@ float shadowAt(vec3 p, vec3 n) {
     vec3 dir = normalize(delta + n * (.006 + .001 * dist));
     vec3 tangent = normalize(cross(dir, abs(dir.y) < .95 ? vec3(0,1,0) : vec3(1,0,0)));
     vec3 bitangent = cross(dir, tangent);
-    float grazing = 1.0 - abs(dot(n, -dir));
-    // The cube map stores the whole terrain, so a small constant bias lets
-    // its depth quantisation re-shadow every terrain strip at grazing angles.
-    // Increase the receiver offset with slope and distance while retaining
-    // the close contact shadow around the stone ring.
-    float bias = .028 + .055 * grazing + .003 * dist;
+    float bias = .009 + .016 * (1.0 - abs(dot(n, -dir)));
     float rot = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(.06711056, .00583715)))) * 6.283185;
     float blocker = 0.0, count = 0.0;
     for (int i = 0; i < 6; ++i) {
@@ -120,13 +120,12 @@ float shadowAt(vec3 p, vec3 n) {
     blocker /= count;
     float penumbra = clamp(.18 * (dist - blocker) / max(blocker * dist, .05), .0011, .045);
     float s = 0.0;
-    for (int i = 0; i < 32; ++i) {
+    for (int i = 0; i < 16; ++i) {
         float a = float(i) * 2.3999632 + rot;
-        vec3 off = (tangent * cos(a) + bitangent * sin(a)) * sqrt((float(i) + .5) / 32.0) * penumbra;
-        float sampleDistance = shadowDistance(dir + off);
-        s += smoothstep(dist - bias - .035, dist - bias + .035, sampleDistance);
+        vec3 off = (tangent * cos(a) + bitangent * sin(a)) * sqrt((float(i) + .5) / 16.0) * penumbra;
+        s += step(dist - bias, shadowDistance(dir + off));
     }
-    return s / 32.0;
+    return s / 16.0;
 }
 
 float moonCascade(sampler2D map, vec3 p, vec3 n, float extent, float normalBias) {
@@ -158,8 +157,15 @@ float moonVisibility(vec3 p, vec3 n) {
     vec3 up = cross(right, -shadowDirection);
     float edge = max(abs(dot(p, right)), abs(dot(p, up))) / 44.0;
     float near = edge < .98 ? moonCascade(moonShadowNear, p, n, 44.0, .025) : 1.0;
-    if (edge < .82) return near;
-    return mix(near, moonCascade(moonShadowFar, p, n, 185.0, .12), smoothstep(.82, .98, edge));
+    float visibility = near;
+    if (edge >= .82)
+        visibility = mix(near, moonCascade(moonShadowFar, p, n, 185.0, .12), smoothstep(.82, .98, edge));
+    if (cloudShadow.z > .001 && p.y < cloudShadow.y) {
+        vec2 point = p.xz + (cloudShadow.y - p.y) * moonDirection.xz / max(.14, moonDirection.y);
+        vec2 uv = clamp(.5 + point * cloudShadow.x, 0.0, 1.0);
+        visibility *= 1.0 - cloudShadow.z * textureLod(skyLighting, vec3(uv, 10.0), 0.0).r;
+    }
+    return visibility;
 }
 
 vec3 perturb(vec3 n, vec2 uv, vec3 detail, float strength) {
@@ -240,8 +246,8 @@ void main() {
     vec3 n = normalize(worldNormal);
     vec3 geometricNormal = n;
     vec3 v = normalize(eye - p);
-    bool meadowPlant = material == 1 || material == 8 || (material >= 15 && material <= 17);
-    bool foliage = meadowPlant || material == 2 || material == 14 || material == 18 || material == 21;
+    bool meadowPlant = material == 1 || material == 8 || material == 27 || (material >= 15 && material <= 17);
+    bool foliage = meadowPlant || material == 2 || material == 14 || material == 18 || material == 21 || material == 26;
     if (foliage && dot(n, v) < 0.0) n = -n;
     float radius = length(p.xz);
     float dist = length(p - eye);
@@ -308,8 +314,10 @@ void main() {
             float snowHeight = p.y + 4.2 * sin(p.x * .13 + p.z * .08) + 9.5 * strata + 4.5 * (microRidge - .5);
             float snow = smoothstep(53.0, 68.0, snowHeight) * smoothstep(.28, .69, geometricNormal.y + .18 * strata);
             vec3 granite = vec3(.036, .044, .056) + rock * .76 * (.72 + .55 * microRidge);
-            float snowSun = max(dot(geometricNormal, moonDirection), 0.0);
-            float sunsetWarmth = skyWeights.y * (1.0 - .72 * skyWeather.y) * smoothstep(.08, .72, snowSun);
+            float snowSun = max(dot(geometricNormal, sunDirection), 0.0);
+            float sunsetWarmth = skyWeights.y * (1.0 - duskSky.x) *
+                                  (1.0 - .72 * skyWeather.y) * smoothstep(.08, .72, snowSun) *
+                                  smoothstep(-.008, .035, sunDirection.y);
             vec3 snowCol = mix(vec3(.66, .76, .92), vec3(1.03, .82, .67), sunsetWarmth)
                           * (.84 + .32 * strata);
             float tundra = (1.0 - smoothstep(20.0, 40.0, p.y)) * smoothstep(.39, .89, geometricNormal.y);
@@ -335,7 +343,7 @@ void main() {
         vec3 living = mix(deepGreen, olive, smoothstep(.05, .75, tint));
         base = mix(living, dryStraw, smoothstep(.69, .99, tint));
         if (material == 8) base = mix(vec3(.24, .255, .10), vec3(.54, .38, .12), tint);
-        if (material == 15) base = mix(vec3(.080, .122, .056), vec3(.146, .206, .091), tint);
+        if (material == 15) base = mix(vec3(.097, .137, .080), vec3(.163, .208, .121), tint);
         float h = clamp(texcoord.y, 0.0, 1.0);
         // Thin blades become nearly black at grazing view angles when their
         // root AO and low sunset irradiance are multiplied together. Keep a
@@ -348,17 +356,37 @@ void main() {
         base *= .92 + .08 * rib + .036 * lengthFiber;
         vec3 bladeSide = cross(n, vec3(0,1,0));
         bladeSide *= inversesqrt(max(dot(bladeSide, bladeSide), .001));
-        n = normalize(n + bladeSide * ((texcoord.x - .5) * .22));
+        if (material == 15) {
+            float width = abs(texcoord.x - .5);
+            float veinPhase = h * 110.0 - width * 29.0 + sin(h * 21.0) * .66;
+            float veins = smoothstep(.87, 1.0, cos(veinPhase)) * (1.0 - smoothstep(1.0, 3.14, fwidth(veinPhase)));
+            float velvet = pow(1.0 - abs(dot(n, v)), 2.6);
+            base += vec3(.020, .021, .016) * (velvet * .8 + veins * .45);
+        } else {
+            n = normalize(n + bladeSide * ((texcoord.x - .5) * .22));
+        }
         rough = mix(.89, .63, h);
         f0 = .025;
         sss = .46 * h;
-    } else if (material == 16 || material == 17) {
-        float rib = sin(texcoord.x * 23.0 + tint * 2.0);
-        base = material == 16 ? mix(vec3(.60, .314, .022), vec3(.94, .622, .058), tint) * (.98 + .047 * rib)
-                              : mix(vec3(.29, .118, .013), vec3(.62, .32, .039), tint);
+    } else if (material == 16) {
+        float t = clamp(texcoord.y - 1.0, 0.0, 1.0);
+        float stripe = texcoord.x * 58.0 + .42 * sin(9.0 * t + tint * 3.8);
+        float ribs = cos(stripe) * (1.0 - smoothstep(1.0, 3.14, fwidth(stripe)));
+        vec3 tip = mix(vec3(.66, .347, .016), vec3(.94, .625, .061), tint);
+        base = mix(tip * vec3(.87, .66, .59), tip, smoothstep(.05, .58, t)) * (1.0 + .052 * ribs);
         f0 = .026;
-        rough = .72;
-        sss = material == 16 ? .62 : .12;
+        rough = .72 - .11 * t;
+        sss = .62;
+    } else if (material == 17) {
+        base = mix(vec3(.188, .052, .008), vec3(.79, .368, .045), tint);
+        f0 = .027;
+        rough = .77;
+        sss = .16;
+    } else if (material == 27) {
+        base = mix(vec3(.073, .107, .037), vec3(.144, .175, .079), tint);
+        f0 = .026;
+        rough = .81;
+        sss = .19;
     } else if (material == 2) {
         vec4 twig = texture(branchMap, vec3(texcoord, 0.0));
         if (twig.a < .26) discard;
@@ -402,41 +430,63 @@ void main() {
         rough = foliage ? .69 : .84;
         f0 = foliage ? .027 : .037;
         sss = foliage ? .19 : .0;
-    } else if (material == 3 || material == 5 || material == 11) {
+    } else if (material == 26) {
+        vec3 inner = vec3(.084, .119, .085);
+        vec3 silver = vec3(.237, .303, .230);
+        base = mix(inner, silver, smoothstep(.18, .86, tint));
+        float rib = exp(-abs(texcoord.x - .5) * 18.0);
+        base *= .93 + .11 * rib + .08 * texcoord.y;
+        ao = mix(.71, .99, tint);
+        rough = .88;
+        f0 = .032;
+        sss = .22;
+    } else if (material == 25) {
+        base = mix(vec3(.092, .063, .041), vec3(.198, .153, .106), tint);
+        rough = .91;
+    } else if (material == 3 || material == 5) {
         vec2 buv = vec2(texcoord.x * 2.4 + tint, texcoord.y * .95);
         vec3 bark = texture(barkMap, buv).rgb;
         base = bark * (material == 3 ? .78 : .58);
-        if (material == 11) {
-            float fibre = .5 + .5 * sin(texcoord.x * 380.0 + 3.0 * sin(texcoord.y * 8.0 + tint));
-            base = mix(vec3(.16,.078,.027), vec3(.34,.20,.082), fibre * .48 + bark.g * .52);
-        }
         n = heightNormal(n, dot(bark, vec3(.25,.65,.10)), .008);
         rough = .86;
-        if (material == 5 || material == 11) {
-            // Charred carbonized inner faces & glowing incandescent ember cracks facing the fire
-            vec3 toCenter = normalize(vec3(-p.x, .18, -p.z) + vec3(1e-4));
-            float inward = smoothstep(-.25, .65, dot(n, toCenter));
-            float heat = (1.0 - smoothstep(.16, .88, radius)) * smoothstep(.08, .58, p.y) * (.45 + .55 * inward);
-            float charMask = clamp(heat * 1.35, 0.0, 1.0);
-            base = mix(base, vec3(.018, .014, .012), charMask * .92);
-            vec2 charUV = vec2(texcoord.x * 12.0, texcoord.y * 15.0);
-            charUV += .55 * sin(charUV.yx * vec2(.7,1.1)) + .18 * sin(charUV.yx * 4.3);
-            float crack = charFissure(charUV) * smoothstep(.22, .68, texture(noiseAtlas, p * 4.8).g);
-            float pulse = .85 + .22 * sin(clockTime * 3.8 + p.x * 7.0 + p.z * 5.0);
-            vec3 emberCol = mix(vec3(2.2, .18, .006), vec3(6.5, 1.6, .08), smoothstep(.45, .95, heat * crack));
-            emission = emberCol * heat * heat * crack * pulse * .24;
-            rough = mix(.82, .95, charMask);
-        }
+    } else if (material == 11) {
+        vec2 wood = texcoord + vec2(tint * .31, tint * .82);
+        float warp = texture(noiseAtlas, vec3(wood * vec2(2.8, .85), tint)).g;
+        float across = wood.x + .021 * (warp - .5);
+        vec2 grain = texture(noiseAtlas, vec3(across * 16.0, wood.y * .48, tint)).rg;
+        float pore = texture(noiseAtlas, vec3(across * 55.0, wood.y * 2.9, tint + .31)).g;
+        float fleck = texture(noiseAtlas, vec3(wood * vec2(7.6, 2.2), tint + .64)).g;
+        float fibres = .57 * grain.g + .23 * pore + .20 * fleck;
+        float fibreScale = 91.0;
+        float resolved = 1.0 - smoothstep(.55, 1.5, fwidth(across) * fibreScale * 8.0);
+        vec2 fine = texture(noiseAtlas, vec3(across * fibreScale, wood.y * 5.8, tint + .46)).rg;
+        float tornFibres = resolved * ((fine.g - .46) - .45 * smoothstep(.50, .84, fine.r));
+        base = mix(vec3(.22, .122, .060), vec3(.67, .45, .238), fibres);
+        base *= (.91 + .11 * tint) * (1.0 + .48 * tornFibres);
+        n = heightNormal(n, fibres - .27 * smoothstep(.58, .90, grain.r) + .28 * tornFibres, .0019);
+        rough = mix(.72, .87, fleck);
     } else if (material == 6) {
-        float r = length(texcoord - .5);
-        float growth = 104.0 * r + 1.8 * sin(texcoord.y * 17.0 + tint * 6.28) + .7 * sin(texcoord.x * 31.0);
-        float rings = .5 + .5 * sin(growth);
-        float angle = atan(texcoord.y - .5, texcoord.x - .5);
-        float splits = pow(max(.0, cos(angle * 7.0 + tint * 9.0 + r * 1.7)), 48.0) * smoothstep(.12, .47, r);
-        base = mix(vec3(.17, .095, .044), vec3(.34, .21, .10), smoothstep(.18, .72, rings));
-        base *= (1.0 - splits * .85) * (.68 + .32 * smoothstep(.05, .44, r));
-        n = heightNormal(n, rings * .18 - splits, .0015);
-        rough = .84;
+        vec2 wood = texcoord - vec2(.48 + .10 * tint, .55 - .09 * tint);
+        vec2 profile = wood * vec2(1.0, .84 + .26 * tint);
+        float r = length(profile);
+        float irregular = texture(noiseAtlas, vec3(wood * 1.19, tint)).g;
+        float growth = r * (116.0 + tint * 49.0) + 3.3 * sin(r * 17.0 + tint * 2.7) + 5.1 * (irregular - .5);
+        float contrast = 1.0 - smoothstep(.64, 3.14, fwidth(growth));
+        float rings = pow(.5 + .5 * cos(growth), 4.0) * contrast;
+        float angle = atan(profile.y, profile.x + 1e-7);
+        float splits = 0.0;
+        for (int i = 0; i < 4; ++i) {
+            vec2 grain = hash2(vec2(float(i), tint * 53.0));
+            float crack = cos(angle - (float(i) + grain.x) * 1.570796 + .2 * sin(r * 16.0 + grain.x * 6.28));
+            float opening = mix(.001, .004, grain.y);
+            splits = max(splits, smoothstep(1.0 - opening, 1.0, crack)
+                               * smoothstep(.14 + .28 * grain.y, .48, r));
+        }
+        float pores = texture(noiseAtlas, vec3(wood * 5.7, tint + .26)).g;
+        base = mix(vec3(.29, .165, .080), vec3(.61, .40, .198), .38 + .41 * pores - .36 * rings);
+        base *= 1.0 - splits * .73;
+        n = heightNormal(n, .26 * pores - .21 * rings - splits, .0018);
+        rough = .82;
     } else if (material == 4) {
         // High-detail fractured boulders with triplanar cliff texture, normal map & subtle top moss
         vec3 w = pow(abs(n), vec3(3.0));
@@ -453,9 +503,18 @@ void main() {
         vec3 scan = texture(mossRockMaps, vec3(texcoord, 0)).rgb;
         base = mix(scan / 12.92, pow((scan + .055) / 1.055, vec3(2.4)), greaterThan(scan, vec3(.04045)));
         vec3 detail = texture(mossRockMaps, vec3(texcoord, 1)).rgb * 2.0 - 1.0;
-        n = perturb(n, texcoord, detail, .84);
-        rough = clamp(texture(mossRockMaps, vec3(texcoord, 2)).r, .38, .96);
-        f0 = .038;
+        vec2 surface = texture(mossRockMaps, vec3(texcoord, 2)).rg;
+        vec3 weights = pow(abs(n), vec3(4.0));
+        weights /= dot(weights, vec3(1.0));
+        n = perturb(n, texcoord, detail, 1.0);
+        // Add only the fine mineral relief. The scan still defines the larger
+        // creases and the color variation, including moss and adhered soil.
+        float moss = smoothstep(.006, .030, base.g - .81 * base.r);
+        n = triplanarNormal(cliffNormal, p * 8.4, n, weights, mix(.32, .095, moss));
+        float detailVariance = max(0.0, 1.0 - dot(detail, detail));
+        rough = clamp(sqrt(surface.r * surface.r + .32 * detailVariance), .53, .97);
+        ao = mix(.37, 1.0, surface.g);
+        f0 = .033;
     } else if (material == 9) {
         // Photogrammetry stone firepit with normal map, soot darkening & damp firelight glint
         vec3 pitCol = texture(pitColor, texcoord).rgb;
@@ -488,6 +547,28 @@ void main() {
         rough = .92;
     }
 
+    if (material == 5 || material == 6 || material == 11) {
+        // Soot gathers unevenly around the faces exposed to the flame. The
+        // char remains on the wood after the active fire goes out.
+        vec3 toCenter = normalize(vec3(-p.x, .26, -p.z) + vec3(1e-4));
+        float inward = smoothstep(-.38, .57, dot(geometricNormal, toCenter));
+        float burn = (1.0 - smoothstep(.18, .93, radius)) * smoothstep(.14, .60, p.y);
+        float soot = texture(noiseAtlas, p * 2.3 + tint).g;
+        float charMask = clamp(burn * (.54 + .63 * inward) + (soot - .45) * burn * .72, 0.0, 1.0);
+        vec3 carbon = mix(vec3(.014, .011, .009), vec3(.041, .036, .031), soot);
+        base = mix(base, carbon, smoothstep(.10, .87, charMask));
+        if (material != 6) {
+            vec3 q = p * 12.5 + tint * 4.0;
+            vec2 cells = vec2(q.y + .67 * q.x, q.z - .52 * q.x);
+            cells += (texture(noiseAtlas, q * .23).rg - .5) * 1.38;
+            float seam = charFissure(cells) * smoothstep(.47, .79, texture(noiseAtlas, p * 5.9).g);
+            float hot = smoothstep(.50, .99, charMask);
+            emission = vec3(2.8, .40, .018) * seam * hot * hot * (.76 + .24 * flicker(clockTime + tint));
+            n = normalize(mix(n, heightNormal(n, -seam, .0009), hot));
+        }
+        rough = mix(rough, .95, charMask);
+    }
+
     float wet = surfaceWetness * (foliage ? .59 : .88);
     float pooled = 0.0;
     if (material == 0 && radius < 17.0 && wet > .001) {
@@ -496,7 +577,8 @@ void main() {
         pooled = wet * flats * smoothstep(.40, .69, soil) * (1.0 - roots * .89) * smoothstep(1.3, 2.3, radius);
     }
     base *= 1.0 - wet * .35 - pooled * .17;
-    rough = mix(rough, foliage ? .43 : .31, wet * .72 + pooled * .22);
+    float wetRoughness = material == 12 ? .47 : (foliage ? .43 : .31);
+    rough = mix(rough, wetRoughness, wet * .72 + pooled * .22);
 
     // Integrate the four radiance lobes reduced from the visible flame.
     vec3 fireEnergy = texelFetch(fireLights, ivec2(4, 1), 0).rgb;

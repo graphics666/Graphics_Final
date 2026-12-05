@@ -33,15 +33,15 @@ vec3 surfaceNormal(vec2 uv, vec3 p) {
 }
 
 float filteredAO(vec2 uv, float z) {
-    vec2 size = vec2(textureSize(obscurance, 0));
-    vec2 texel = uv * size - .5;
-    vec2 origin = floor(texel);
+    ivec2 last = textureSize(obscurance, 0) - 1;
+    vec2 texel = (uv * resolution - .5) * .5;
+    ivec2 origin = ivec2(floor(texel));
     vec2 blend = fract(texel);
     float sum = 0.0, weights = 0.0;
     for (int y = 0; y < 2; ++y) {
         for (int x = 0; x < 2; ++x) {
-            vec2 sampleUV = (origin + vec2(x, y) + .5) / size;
-            vec2 sampleAO = texture(obscurance, sampleUV).rg;
+            ivec2 tap = clamp(origin + ivec2(x, y), ivec2(0), last);
+            vec2 sampleAO = texelFetch(obscurance, tap, 0).rg;
             vec2 bilinear = mix(1.0 - blend, blend, vec2(x, y));
             float w = bilinear.x * bilinear.y * exp(-abs(sampleAO.y - z) * 28.0 / (1.0 + z * .04));
             sum += sampleAO.x * w;

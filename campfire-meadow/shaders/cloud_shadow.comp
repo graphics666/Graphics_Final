@@ -1,0 +1,38 @@
+#version 430 core
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 3) uniform sampler2DArray skies;
+layout(rgba16f, binding = 0) writeonly uniform image2D opacityMap;
+uniform vec2 cloudPlane; // world span, height
+uniform vec3 photoSun;
+uniform float daySkyRotation;
+
+float cloudOpacity(vec2 point) {
+    vec3 direction = normalize(vec3(point.x, cloudPlane.y, point.y));
+    float u = .5 + (atan(direction.z, direction.x) + daySkyRotation) / 6.2831853;
+    float v = acos(direction.y) / 3.14159265;
+    vec3 sky = textureLod(skies, vec3(u, v, 0.0), 0.0).rgb;
+    // Clouds are more neutral than clear blue sky. Discount the photographed
+    // sun and its aureole, and fade low-angle samples near the horizon.
+    float blueExcess = (sky.b - sky.r) / max(sky.b + sky.r, .001);
+    float cloud = 1.0 - smoothstep(.075, .25, blueExcess);
+    float glare = 1.0 - smoothstep(.98384, .9968, dot(direction, photoSun));
+    return cloud * glare * smoothstep(.24, .48, direction.y);
+}
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(opacityMap);
+    if (any(greaterThanEqual(pixel, size))) return;
+    vec2 uv = (vec2(pixel) + .5) / vec2(size);
+    vec2 point = (uv - .5) * cloudPlane.x;
+    float opacity = 0.0;
+    for (int z = -1; z <= 1; ++z) {
+        for (int x = -1; x <= 1; ++x) {
+            float weight = float((2 - abs(x)) * (2 - abs(z))) / 16.0;
+            opacity += cloudOpacity(point + vec2(x, z) * 7.0) * weight;
+        }
+    }
+    vec2 edge = min(uv, 1.0 - uv);
+    opacity *= smoothstep(.012, .10, min(edge.x, edge.y));
+    imageStore(opacityMap, pixel, vec4(opacity, 0.0, 0.0, 1.0));
+}

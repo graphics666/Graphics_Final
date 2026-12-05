@@ -95,6 +95,7 @@ public:
     void StepEmbers(const SimParams& p, float dt, float time);
     void UpdateLighting(const SimParams& p, float time);
     void UpdateCachedLighting(const SimParams& p, const FireCache& cache, float wind, float fireActivity, float time);
+    void UpdateSmokeTransmission(float smokeDensity, float time, Vec3 lightDirection, bool cachedFire);
     void Warmup(const SimParams& p, int frames, float& simTime);
 
     GLuint GetVelocityTex() const { return velTex[velIdx]; }
@@ -102,6 +103,7 @@ public:
     GLuint GetLightTex() const { return lightIdx < 0 ? lightSeedTex : lightTex[lightIdx]; }
     GLuint GetFlameTex() const { return flameTex; }
     GLuint GetFireLights() const { return fireLights; }
+    GLuint GetSmokeOpticalDepth() const { return smokeOpticalDepth; }
     static Vec3 FlameMin() { return {-1.60f, .0f, -1.60f}; }
     static Vec3 FlameMax() { return {1.60f, 2.88f, 1.60f}; }
 
@@ -109,9 +111,11 @@ private:
     GLuint flameTex = 0;
     GLuint fireLights = 0;
     GLuint lightSeedTex = 0;
+    GLuint smokeOpticalDepth = 0;
     Shader csFlame;
     Shader csCachedFire;
     Shader csFireLights;
+    Shader csSmokeTransmission;
 
     GLuint Create3DTexture(int w, int h, int d, GLenum internalFmt, GLenum wrapMode);
     void Generate3DNoiseTextures();

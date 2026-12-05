@@ -9,6 +9,8 @@ layout(binding=10) uniform sampler2D sceneDepth;
 uniform vec2 projection, clipRange, fogResolution, skyWeather;
 uniform vec3 eye, rightAxis, upAxis, frontAxis, moonDirection;
 uniform vec3 shadowDirection, directLight, skyWeights, skyAngles;
+uniform vec3 duskSky, stormTint, sunDirection;
+uniform vec3 cloudShadow;
 uniform float clockTime, windStrength, waterLevel;
 uniform bool prefilteredSky, mirrorView;
 out vec4 color;
@@ -27,13 +29,17 @@ vec3 skyFill(vec3 ray) {
                 vec3 radiance = textureLod(skyLighting, vec3(u + skyAngles[i] / (2.0 * PI), v, float(i)), lod).rgb;
                 if (i == 1) {
                     float lowSky = exp(-max(d.y - .15, 0.0) * 5.2);
-                    float towardSunset = pow(max(0.0, dot(d, moonDirection)), 4.8);
+                    float towardSunset = pow(max(0.0, dot(d, sunDirection)), 4.8);
                     float warmBand = lowSky * (.10 + .90 * towardSunset);
                     radiance *= mix(vec3(.71, .88, 1.22),
                                     mix(vec3(1.79, .64, .56), vec3(2.67, .87, .27),
                                         smoothstep(.075, .33, dot(radiance, vec3(.2126, .7152, .0722)))),
                                     warmBand);
                     radiance += vec3(.52, .133, .025) * (1.0 - smoothstep(.082, .36, d.y)) * towardSunset;
+                    if (duskSky.x > .001) {
+                        vec3 afterglow = textureLod(skyLighting, vec3(u + duskSky.y / (2.0 * PI), v, 4.0), lod).rgb;
+                        radiance = mix(radiance, afterglow, duskSky.x);
+                    }
                 }
                 clear += skyWeights[i] * radiance;
             }
@@ -41,8 +47,6 @@ vec3 skyFill(vec3 ray) {
     }
     if (skyWeather.x <= 0.0) return clear;
     vec3 storm = textureLod(skyLighting, vec3(u, v, 3.0), lod).rgb;
-    vec3 stormTint = skyWeights.x * vec3(.92, .97, 1.0) + skyWeights.y * vec3(.55, .41, .33)
-                   + skyWeights.z * vec3(.035, .041, .062);
     return mix(clear, storm * stormTint * (1.0 - .26 * skyWeather.y), skyWeather.x);
 }
 
@@ -86,12 +90,17 @@ void main() {
     float day = 1.0 - skyWeights.z;
     vec3 ambient = skyFill(ray) * mix(.72, .90, day);
     float mu = dot(ray, moonDirection);
-    vec3 beam = directLight * phaseHG(.59, mu) * mix(.33, .59, skyWeights.y) * (1.0 - .65 * skyWeather.y);
+    float goldenHour = skyWeights.y * (1.0 - duskSky.x);
+    vec3 beam = directLight * phaseHG(.59, mu) * mix(.33, .59, goldenHour) * (1.0 - .65 * skyWeather.y);
     bool castShadows = dot(beam, vec3(1.0)) > .005;
     vec3 lightRight = normalize(cross(-shadowDirection, vec3(0.0, 1.0, 0.0)));
     vec3 lightUp = cross(lightRight, -shadowDirection);
     vec3 shadowStart = vec3(dot(eye, lightRight), dot(eye, lightUp), (199.9 - dot(eye, shadowDirection)) / 419.9);
     vec3 shadowRay = vec3(dot(ray, lightRight), dot(ray, lightUp), -dot(ray, shadowDirection) / 419.9);
+    vec2 cloudSlope = moonDirection.xz / max(.14, moonDirection.y);
+    vec2 cloudStart = .5 + (eye.xz + (cloudShadow.y - eye.y) * cloudSlope) * cloudShadow.x;
+    vec2 cloudRay = (ray.xz - ray.y * cloudSlope) * cloudShadow.x;
+    bool castClouds = castShadows && cloudShadow.z > .001;
 
     float jitter = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(.06711056, .00583715))));
     vec2 taps = vec2(cos(jitter * 2.0 * PI), sin(jitter * 2.0 * PI)) * 1.24;
@@ -112,9 +121,13 @@ void main() {
         float mist = exp(-height / 5.4) * basin * (.27 + .93 * clouds * clouds);
         float haze = mix(.00245, .00173, day) * exp(-height / 57.0);
         float wetAir = .00360 * skyWeather.y * exp(-height / 25.0);
-        float sigma = haze + wetAir + mist * (.0023 + .0062 * skyWeather.y + .0026 * skyWeights.y);
+        float sigma = haze + wetAir + mist * (.0023 + .0062 * skyWeather.y + .0026 * goldenHour);
         float stepT = exp(-sigma * (next - prev));
         float lit = castShadows ? visibility(shadowStart + shadowRay * t, taps) : 1.0;
+        if (castClouds && p.y < cloudShadow.y) {
+            vec2 cloudUV = clamp(cloudStart + cloudRay * t, 0.0, 1.0);
+            lit *= 1.0 - cloudShadow.z * textureLod(skyLighting, vec3(cloudUV, 10.0), 0.0).r;
+        }
         scatter += trans * (1.0 - stepT) * (ambient + beam * lit);
         trans *= stepT;
         prev = next;

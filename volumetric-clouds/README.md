@@ -1,6 +1,6 @@
 # OpenGL 体积云光照实验
 
-双击 `build/bin/CloudLight.exe` 进入日光场景。按 **2** 切换到月夜，太阳和月亮共用一个可移动的光照方向，便于在同一机位比较云缘、云腹和云隙。实际渲染截图在 [日光](previews/day.png) 和 [月夜](previews/night.png)。
+双击 `build/bin/CloudLight.exe` 进入日光场景。按 **2** 切换到月夜，太阳和月亮共用一个可移动的光照方向，便于在同一机位比较云缘、云腹和云隙。
 
 | 操作 | 效果 |
 | --- | --- |
@@ -29,6 +29,7 @@ Windows，支持 OpenGL 4.3 的显卡，CMake 3.24 或以上。GLFW 源码压缩
 cmake -S . -B build -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 build\bin\CloudLight.exe
+if not exist previews mkdir previews
 build\bin\CloudLight.exe --high --capture previews\day.png
 build\bin\CloudLight.exe --high --night --capture previews\night.png
 build\bin\CloudLight.exe --benchmark
