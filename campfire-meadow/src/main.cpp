@@ -27,7 +27,9 @@ constexpr GLenum imageArray = 0x8C1A;
 constexpr GLenum clipDistance0 = 0x3000;
 constexpr GLenum elementArrayBuffer = 0x8893;
 constexpr float nearZ = .055f, farZ = 285.f, focal = 1.93f;
-constexpr int atmosphereReduction = 3;
+// Half-resolution aerial perspective keeps mountain silhouettes and smoke
+// edges stable while still avoiding a full-resolution volumetric pass.
+constexpr int atmosphereReduction = 2;
 
 struct Camera {
     Vec3 eye{.0f, 1.46f, -6.1f};
@@ -763,7 +765,9 @@ GLuint shadowCube(Shader& shader, GLuint vao, int count, float time) {
     constexpr int kShadowRes = 2048;
     GLuint id = texture(8, cubeMap), fbo;
     glGenFramebuffers(1, &fbo);
-    sampling(cubeMap, GL_NEAREST, GL_NEAREST, GL_CLAMP_TO_EDGE);
+    // Linear depth filtering removes quantised terrain bands in the receiver
+    // shadow while the shader still performs its own soft blocker test.
+    sampling(cubeMap, GL_LINEAR, GL_LINEAR, GL_CLAMP_TO_EDGE);
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
     glDrawBuffer(GL_NONE);
     glReadBuffer(GL_NONE);
@@ -776,6 +780,7 @@ GLuint shadowCube(Shader& shader, GLuint vao, int count, float time) {
     shader.SetFloat("orthoExtent", 0.f);
     shader.SetFloat("clockTime", time);
     shader.SetFloat("windStrength", 1.f);
+    shader.SetInt("omitGround", 1);
     glEnable(GL_DEPTH_TEST);
     glBindVertexArray(vao);
     glViewport(0, 0, kShadowRes, kShadowRes);
@@ -790,6 +795,7 @@ GLuint shadowCube(Shader& shader, GLuint vao, int count, float time) {
         shader.SetVec3("rightAxis", Cross(front[i], ups[i]));
         glDrawElements(GL_TRIANGLES, count, GL_UNSIGNED_INT, nullptr);
     }
+    shader.SetInt("omitGround", 0);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glDeleteFramebuffers(1, &fbo);
     return id;
@@ -816,6 +822,7 @@ std::array<GLuint, 2> directionalShadows(Shader& shader, GLuint vao, int count, 
     shader.SetVec2("clipRange", .1f, 420.f);
     shader.SetFloat("clockTime", time);
     shader.SetFloat("windStrength", wind);
+    shader.SetInt("omitGround", 0);
     glEnable(GL_DEPTH_TEST);
     glEnable(GL_POLYGON_OFFSET_FILL);
     glPolygonOffset(1.4f, 2.f);
@@ -833,6 +840,7 @@ std::array<GLuint, 2> directionalShadows(Shader& shader, GLuint vao, int count, 
         glDrawElements(GL_TRIANGLES, count, GL_UNSIGNED_INT, nullptr);
     }
     glDisable(GL_POLYGON_OFFSET_FILL);
+    shader.SetInt("omitGround", 0);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glDeleteFramebuffers(1, &fbo);
     return maps;

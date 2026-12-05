@@ -70,7 +70,7 @@ float ditherHash(vec2 p) {
 
 void main() {
     vec2 uv = gl_FragCoord.xy / resolution;
-    vec3 hdr = microSharpen(uv, .065);
+    vec3 hdr = microSharpen(uv, .0);
     vec3 bloom = texture(bloomTex, uv).rgb;
     hdr += bloom * .16;
 

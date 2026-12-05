@@ -152,7 +152,12 @@ void main() {
                     float keyDepth = textureLod(solarShadow, samplePos.xy, 0.0).r;
                     lit = smoothstep(-.00052, .00052, keyDepth - samplePos.z);
                 }
-                smokeLight = localScattering + directScattering + skyScattering + sunScattering * lit;
+                float sunsetSmoke = skyWeights.y * (1.0 - .72 * skyWeather.y)
+                                  * smoothstep(.30, 1.85, p.y)
+                                  * (.14 + .86 * hg(.36, dot(rd, moonDirection)));
+                vec3 warmSkyScatter = vec3(1.22, .39, .095) * sunsetSmoke * .20;
+                smokeLight = localScattering + directScattering + skyScattering
+                           + warmSkyScatter + sunScattering * lit;
             }
         }
 

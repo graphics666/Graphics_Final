@@ -29,7 +29,10 @@ void main() {
             vec3 spectrum = mix(vec3(1.0, .065, .002), vec3(1.0, .46, .045), heat);
             spectrum = mix(spectrum, vec3(1.0, .83, .36), smoothstep(.69, .96, heat));
             float extinction = flame * (.22 + .74 * flame);
-            value = vec4(spectrum * (flame * flame * 58.0 * intensity), extinction) * fireActivity;
+            // Keep the hottest cores white-yellow while leaving enough headroom
+            // for the orange envelope and the surrounding firelight to remain
+            // visible after AgX mapping.
+            value = vec4(spectrum * (flame * flame * 46.0 * intensity), extinction) * fireActivity;
         } else {
             value.r = data.r * 2.3 * fireActivity;
         }

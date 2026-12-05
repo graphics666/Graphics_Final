@@ -25,7 +25,16 @@ vec3 skyFill(vec3 ray) {
         for (int i = 0; i < 3; ++i) {
             if (skyWeights[i] > .001) {
                 vec3 radiance = textureLod(skyLighting, vec3(u + skyAngles[i] / (2.0 * PI), v, float(i)), lod).rgb;
-                if (i == 1) radiance *= mix(vec3(1.15, .95, .84), vec3(.95, .98, 1.04), smoothstep(.0, .55, d.y));
+                if (i == 1) {
+                    float lowSky = exp(-max(d.y - .15, 0.0) * 5.2);
+                    float towardSunset = pow(max(0.0, dot(d, moonDirection)), 4.8);
+                    float warmBand = lowSky * (.10 + .90 * towardSunset);
+                    radiance *= mix(vec3(.71, .88, 1.22),
+                                    mix(vec3(1.79, .64, .56), vec3(2.67, .87, .27),
+                                        smoothstep(.075, .33, dot(radiance, vec3(.2126, .7152, .0722)))),
+                                    warmBand);
+                    radiance += vec3(.52, .133, .025) * (1.0 - smoothstep(.082, .36, d.y)) * towardSunset;
+                }
                 clear += skyWeights[i] * radiance;
             }
         }

@@ -102,7 +102,12 @@ float shadowAt(vec3 p, vec3 n) {
     vec3 dir = normalize(delta + n * (.006 + .001 * dist));
     vec3 tangent = normalize(cross(dir, abs(dir.y) < .95 ? vec3(0,1,0) : vec3(1,0,0)));
     vec3 bitangent = cross(dir, tangent);
-    float bias = .009 + .016 * (1.0 - abs(dot(n, -dir)));
+    float grazing = 1.0 - abs(dot(n, -dir));
+    // The cube map stores the whole terrain, so a small constant bias lets
+    // its depth quantisation re-shadow every terrain strip at grazing angles.
+    // Increase the receiver offset with slope and distance while retaining
+    // the close contact shadow around the stone ring.
+    float bias = .028 + .055 * grazing + .003 * dist;
     float rot = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(.06711056, .00583715)))) * 6.283185;
     float blocker = 0.0, count = 0.0;
     for (int i = 0; i < 6; ++i) {
@@ -115,12 +120,13 @@ float shadowAt(vec3 p, vec3 n) {
     blocker /= count;
     float penumbra = clamp(.18 * (dist - blocker) / max(blocker * dist, .05), .0011, .045);
     float s = 0.0;
-    for (int i = 0; i < 16; ++i) {
+    for (int i = 0; i < 32; ++i) {
         float a = float(i) * 2.3999632 + rot;
-        vec3 off = (tangent * cos(a) + bitangent * sin(a)) * sqrt((float(i) + .5) / 16.0) * penumbra;
-        s += step(dist - bias, shadowDistance(dir + off));
+        vec3 off = (tangent * cos(a) + bitangent * sin(a)) * sqrt((float(i) + .5) / 32.0) * penumbra;
+        float sampleDistance = shadowDistance(dir + off);
+        s += smoothstep(dist - bias - .035, dist - bias + .035, sampleDistance);
     }
-    return s / 16.0;
+    return s / 32.0;
 }
 
 float moonCascade(sampler2D map, vec3 p, vec3 n, float extent, float normalBias) {
@@ -130,12 +136,20 @@ float moonCascade(sampler2D map, vec3 p, vec3 n, float extent, float normalBias)
     vec3 q = p + n * normalBias;
     vec2 uv = vec2(dot(q, right), dot(q, up)) / (2.0 * extent) + .5;
     if (any(lessThan(uv, vec2(.001))) || any(greaterThan(uv, vec2(.999)))) return 1.0;
-    float ref = (200.0 - dot(q, shadowDirection) - .1) / 419.9 - .000015;
+    // Receiver bias must grow on grazing terrain. A fixed six-millimetre bias
+    // is enough for a horizontal receiver but leaves quantised self-shadow
+    // bands on the broad sloping terrain triangles.
+    float ndl = abs(dot(normalize(n), forward));
+    float slope = clamp((1.0 - ndl) / max(ndl, .16), 0.0, 4.0);
+    float bias = (.000035 + .00018 * slope) * (extent < 60.0 ? 1.25 : 1.0);
+    float ref = (200.0 - dot(q, shadowDirection) - .1) / 419.9 - bias;
     vec2 texel = 1.0 / vec2(textureSize(map, 0));
     float visibility = 0.0;
+    float softness = .000018 + bias * .16;
     for (int y = -1; y <= 1; ++y)
         for (int x = -1; x <= 1; ++x)
-            visibility += step(ref, texture(map, uv + vec2(x,y) * texel * 1.15).r);
+            visibility += smoothstep(ref - softness, ref + softness,
+                                     texture(map, uv + vec2(x,y) * texel * 1.15).r);
     return visibility / 9.0;
 }
 
@@ -294,7 +308,10 @@ void main() {
             float snowHeight = p.y + 4.2 * sin(p.x * .13 + p.z * .08) + 9.5 * strata + 4.5 * (microRidge - .5);
             float snow = smoothstep(53.0, 68.0, snowHeight) * smoothstep(.28, .69, geometricNormal.y + .18 * strata);
             vec3 granite = vec3(.036, .044, .056) + rock * .76 * (.72 + .55 * microRidge);
-            vec3 snowCol = vec3(.66, .76, .92) * (.84 + .32 * strata);
+            float snowSun = max(dot(geometricNormal, moonDirection), 0.0);
+            float sunsetWarmth = skyWeights.y * (1.0 - .72 * skyWeather.y) * smoothstep(.08, .72, snowSun);
+            vec3 snowCol = mix(vec3(.66, .76, .92), vec3(1.03, .82, .67), sunsetWarmth)
+                          * (.84 + .32 * strata);
             float tundra = (1.0 - smoothstep(20.0, 40.0, p.y)) * smoothstep(.39, .89, geometricNormal.y);
             vec3 exposed = mix(granite, mix(granite * vec3(1.20, 1.06, .91), meadowCol * vec3(.76, .93, .69), tundra), daylight);
             vec3 alpineCol = mix(exposed, snowCol, snow);
@@ -320,8 +337,12 @@ void main() {
         if (material == 8) base = mix(vec3(.24, .255, .10), vec3(.54, .38, .12), tint);
         if (material == 15) base = mix(vec3(.080, .122, .056), vec3(.146, .206, .091), tint);
         float h = clamp(texcoord.y, 0.0, 1.0);
-        ao = mix(.29, 1.0, pow(h, .56));
-        base *= mix(.57, 1.08, h);
+        // Thin blades become nearly black at grazing view angles when their
+        // root AO and low sunset irradiance are multiplied together. Keep a
+        // small green floor and let the silhouette remain darker than the
+        // surrounding meadow without turning into ink-like lines.
+        ao = mix(.48, 1.0, pow(h, .56));
+        base *= mix(.72, 1.08, h);
         float rib = exp(-pow((texcoord.x - .5) * (material == 15 ? 23.0 : 14.0), 2.0));
         float lengthFiber = sin(texcoord.x * 43.0 + .7 * sin(6.0 * h));
         base *= .92 + .08 * rib + .036 * lengthFiber;
@@ -510,10 +531,20 @@ void main() {
     float moonSpec = ggxSpec(n, v, moonDirection, rough, f0) * (meadowPlant ? .53 : 1.0);
     vec3 diffuseNormal = meadowPlant ? normalize(mix(n, vec3(0.0, 1.0, 0.0), .33)) : n;
     vec3 skyFill = skyIrradiance(diffuseNormal);
+    if (meadowPlant) {
+        vec3 horizon = skyIrradiance(normalize(vec3(-n.x, .24, -n.z)));
+        skyFill = max(skyFill, horizon * .42 + vec3(.012, .018, .007));
+    }
     vec3 bounce = fireEnergy * .023 * exp(-radius * .65) * max(.12, n.y * .5 + .5);
     float reflected = environmentReflectance(f0, rough, dot(n, v));
     vec3 reflectedSky = sampleSkyLighting(reflect(-v, n), true, rough);
     vec3 ambient = (base * (skyFill + bounce) * (1.0 - f0) + reflectedSky * reflected) * ao;
+    if (meadowPlant) {
+        // Keep backlit blades readable when the sun is below the ridge. This
+        // is a small sky bounce, not an emissive leaf term, so the grass still
+        // follows the surrounding exposure and weather colour.
+        ambient += base * vec3(.045, .072, .024) * (1.0 - .32 * skyWeather.y);
+    }
     float moonTransmission = sss * .32 * max(dot(-n,moonDirection), .0);
     vec3 moonLit = directLight * moonVis * (diffuseBRDF(base,n,v,moonDirection,rough,f0) + vec3(moonSpec) + base * moonTransmission / PI);
     vec3 radiance = ambient + moonLit + fireLit + emission * hearthGlow;
