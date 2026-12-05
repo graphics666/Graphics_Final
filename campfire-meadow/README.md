@@ -34,6 +34,8 @@ build\bin\CampfireMeadow.exe --benchmark
 
 `--time` 和 `--weather` 的取值为 0 到 1，三种典型状态分别对应 0、0.5 和 1。`--night` 等价于 `--time 1`。`--procedural-fire` 可调出旧版实时流体作为对照。截图为 2560 × 1440，默认窗口及短时基准为 1600 × 900。
 
+构建成功后可用 PowerShell 运行 `./packaging/package.ps1`，在 `packaging/dist` 生成便携 ZIP。脚本会检查 x64 程序的 DLL 导入，ZIP 中包含 EXE、着色器、素材与运行说明。
+
 ## 渲染
 
 五张实拍 HDR 天空负责白天、夕阳、日落余晖、夜晚与阴雨的渐变。夕阳随太阳下降，太阳低于地平线时直射光消退，再由蓝紫色的余晖照亮山谷。漫反射辐照度和按 GGX 粗糙度预过滤的反射跟随天空过渡。可运行 `python tools/bake_sky_reflections.py assets` 重新生成反射层。场景使用 4× MSAA、两级方向光阴影、环境遮蔽、接触阴影和 AgX 映射。太阳或月亮的方向变化时更新两级阴影。近处树木随风摆动时重绘树影，并复用近处地形和其他物体的阴影缓存。 [环境反射的分离积分](https://cdn2.unrealengine.com/Resources/files/2013SiggraphPresentationsNotes-26915738.pdf) · [湿材质的受光](https://graphics.stanford.edu/~henrik/papers/egwr99/)

@@ -1,0 +1,43 @@
+name: Windows build and portable package
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Configure Campfire Meadow
+        run: cmake -S campfire-meadow -B campfire-meadow/build -G "Visual Studio 17 2022" -A x64
+
+      - name: Build Campfire Meadow
+        run: cmake --build campfire-meadow/build --config Release --parallel
+
+      - name: Configure Volumetric Clouds
+        run: cmake -S volumetric-clouds -B volumetric-clouds/build -G "Visual Studio 17 2022" -A x64
+
+      - name: Build Volumetric Clouds
+        run: cmake --build volumetric-clouds/build --config Release --parallel
+
+      - name: Verify imports and package Campfire Meadow
+        run: ./campfire-meadow/packaging/package.ps1
+
+      - name: Upload portable ZIP
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v7
+        with:
+          path: campfire-meadow/packaging/dist/CampfireMeadow-win64.zip
+          if-no-files-found: error
+          archive: false
