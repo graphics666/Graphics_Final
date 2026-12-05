@@ -9,7 +9,7 @@ layout(binding=1) uniform sampler2D moonShadowNear;
 layout(binding=2) uniform sampler2D moonShadowFar;
 layout(binding=3) uniform sampler2DArray branchMap;
 layout(binding=4) uniform sampler2D pitColor;
-layout(binding=5) uniform sampler2D floorMap;
+layout(binding=5) uniform sampler2DArray floorMap;
 layout(binding=6) uniform sampler2D barkMap;
 layout(binding=7) uniform sampler2D alpineMap;
 layout(binding=8) uniform samplerCube fireShadow;
@@ -18,7 +18,7 @@ layout(binding=10) uniform sampler2DArray skyLighting;
 layout(binding=11) uniform sampler2D pitNormal;
 layout(binding=12) uniform sampler2DArray cliffMaterials;
 layout(binding=13) uniform sampler2D cliffNormal;
-layout(binding=14) uniform sampler2D floorNormal;
+layout(binding=14) uniform sampler2DArray floorNormal;
 layout(binding=15) uniform sampler2D fireLights;
 
 uniform vec3 eye,moonDirection;
@@ -245,12 +245,12 @@ void main() {
     vec3 p = worldPos;
     vec3 n = normalize(worldNormal);
     vec3 geometricNormal = n;
-    vec3 v = normalize(eye - p);
+    vec3 toEye = eye - p;
+    vec3 v = normalize(toEye);
     bool meadowPlant = material == 1 || material == 8 || material == 27 || (material >= 15 && material <= 17);
     bool foliage = meadowPlant || material == 2 || material == 14 || material == 18 || material == 21 || material == 26;
     if (foliage && dot(n, v) < 0.0) n = -n;
     float radius = length(p.xz);
-    float dist = length(p - eye);
 
     vec3 base = vec3(.14);
     vec3 emission = vec3(0.0);
@@ -260,43 +260,72 @@ void main() {
     float ao = 1.0;
     float coverage = 1.0;
     float daylight = 1.0 - skyWeights.z;
-    float roots = 0.0;
+    float roots = 0.0, groundPorosity = 0.0;
 
     if (material == 0) {
-        // Anti-tiled forest floor transitioning organically to alpine meadow & jagged rocky peaks
-        vec3 floorCol = sampleNoTile(floorMap, p.xz * .40, .57);
-        vec3 meadowCol = sampleNoTile(alpineMap, p.xz * .22 + vec2(.31, .66), .61);
-        float earthMask = mix(.22, .94, 1.0 - smoothstep(1.35, 4.8, radius));
-        float damp = smoothstep(.29, .69, texture(noiseAtlas, vec3(p.xz * .083 + .18, .37)).g);
-        meadowCol *= mix(vec3(1.0), mix(vec3(1.10, 1.06, .73), vec3(.71, .94, .48), damp), daylight);
-        float coverBlend = 1.0 - smoothstep(31.0, 38.0, radius);
-        if (coverBlend > 0.0) {
-            roots = texture(alpineMap, .5 + p.xz / meadowCoverSpan).a;
-            earthMask = mix(earthMask, mix(.81, .17, smoothstep(.16, .74, roots)), coverBlend);
-            meadowCol *= mix(vec3(1.0), vec3(.67, .85, .47), roots * daylight * coverBlend);
-            ao *= 1.0 - .25 * roots * coverBlend;
+        float mountain = smoothstep(38.0, 56.0, radius);
+        float tundra = (1.0 - smoothstep(20.0, 40.0, p.y)) * smoothstep(.39, .89, geometricNormal.y);
+        vec3 meadowCol = vec3(0.0);
+        float damp = 0.0;
+        if (mountain < 1.0 || (tundra > 0.0 && daylight > 0.0)) {
+            damp = smoothstep(.29, .69, texture(noiseAtlas, vec3(p.xz * .083 + .18, .37)).g);
+            meadowCol = sampleNoTile(alpineMap, p.xz * .22 + vec2(.31, .66), .61);
+            meadowCol *= mix(vec3(1.0), mix(vec3(1.10, 1.06, .73), vec3(.71, .94, .48), damp), daylight);
         }
-        earthMask = clamp(earthMask * mix(1.0, mix(.83, 1.14, 1.0 - damp), daylight), 0.0, 1.0);
-        base = mix(meadowCol * vec3(.86, .98, .74), floorCol * vec3(.96, .88, .78), earthMask);
-        // Scorched soot & dark ash transition immediately inside/around the hearth collar
-        float scorch = smoothstep(.78, 1.85, radius);
-        base *= mix(.14, .82, scorch);
-        // Grounding contact AO right under the firepit stone ring
-        float pitContact = 1.0 - .55 * exp(-pow((radius - 1.08) / .24, 2.0));
-        ao *= pitContact;
-        rough = mix(.86, .66, smoothstep(.18, .65, floorCol.g));
-
-        if (radius < 46.0) {
+        if (mountain < 1.0) {
+            // Near the fire, separate the bare soil from the modeled leaf litter.
+            float soilVariation = texture(noiseAtlas, vec3(p.xz * .30 + .18, .37)).g;
+            float sand = 1.0 - smoothstep(4.7, 8.7, radius + 3.1 * (soilVariation - .5));
             vec2 uv1 = p.xz * .40;
             vec2 uv2 = mat2(.80, -.60, .60, .80) * (uv1 * .57) + vec2(.37, .71);
-            float blend = smoothstep(.22, .78, texture(noiseAtlas, vec3(uv1 * .16, .25)).g) * .48;
-            vec3 n1 = perturb(n, uv1, texture(floorNormal, uv1).rgb * 2.0 - 1.0, .62);
-            vec3 n2 = perturb(n, uv2, texture(floorNormal, uv2).rgb * 2.0 - 1.0, .62);
-            n = normalize(mix(n1, n2, blend));
+            float floorBlend = smoothstep(.22, .78, texture(noiseAtlas, vec3(uv1 * .16, .25)).g) * .48;
+            vec3 floorCol = vec3(0.0);
+            if (sand < 1.0)
+                floorCol = (1.0 - sand) * mix(texture(floorMap, vec3(uv1, 0.0)).rgb,
+                                             texture(floorMap, vec3(uv2, 0.0)).rgb, floorBlend);
+            if (sand > 0.0)
+                floorCol += sand * mix(texture(floorMap, vec3(uv1 * 1.25, 1.0)).rgb,
+                                       texture(floorMap, vec3(uv2 * 1.25, 1.0)).rgb, floorBlend) * 1.24;
+            float earthMask = mix(.22, .94, 1.0 - smoothstep(1.35, 4.8, radius));
+            float coverBlend = 1.0 - smoothstep(31.0, 38.0, radius);
+            if (coverBlend > 0.0) {
+                roots = texture(alpineMap, .5 + p.xz / meadowCoverSpan).a;
+                earthMask = mix(earthMask, mix(.81, .17, smoothstep(.16, .74, roots)), coverBlend);
+                meadowCol *= mix(vec3(1.0), vec3(.67, .85, .47), roots * daylight * coverBlend);
+                ao *= 1.0 - .25 * roots * coverBlend;
+            }
+            earthMask = clamp(earthMask * mix(1.0, mix(.83, 1.14, 1.0 - damp), daylight), 0.0, 1.0);
+            base = mix(meadowCol * vec3(.86, .98, .74), floorCol * vec3(.96, .88, .78), earthMask);
+            // Ash spreads between the stones and thins into the surrounding soil.
+            float ashEdge = radius + .45 * (soilVariation - .5);
+            float scorch = smoothstep(.66, 1.77, ashEdge);
+            base *= mix(vec3(.25, .26, .29), vec3(.90, .88, .84), scorch);
+            float collar = (radius - 1.08) / .17;
+            float pitContact = 1.0 - .43 * exp(-collar * collar);
+            ao *= pitContact;
+            groundPorosity = mix(.48, .89, earthMask) * (.81 + .19 * soilVariation);
+            rough = clamp(.80 + .12 * earthMask - .15 * smoothstep(.05, .36, floorCol.g), .66, .96);
+
+            float normalDetail = (1.0 - smoothstep(36.0, 48.0, radius)) *
+                                 (1.0 - smoothstep(784.0, 2304.0, dot(toEye, toEye)));
+            if (normalDetail > 0.0) {
+                vec3 detail1 = vec3(0.0), detail2 = vec3(0.0);
+                if (sand < 1.0) {
+                    detail1 = (1.0 - sand) * texture(floorNormal, vec3(uv1, 0.0)).rgb;
+                    detail2 = (1.0 - sand) * texture(floorNormal, vec3(uv2, 0.0)).rgb;
+                }
+                if (sand > 0.0) {
+                    detail1 += sand * texture(floorNormal, vec3(uv1 * 1.25, 1.0)).rgb;
+                    detail2 += sand * texture(floorNormal, vec3(uv2 * 1.25, 1.0)).rgb;
+                }
+                float strength = normalDetail * mix(.34, .73, earthMask);
+                vec3 n1 = perturb(n, uv1, detail1 * 2.0 - 1.0, strength);
+                vec3 n2 = perturb(n, uv2, detail2 * 2.0 - 1.0, strength);
+                n = normalize(mix(n1, n2, floorBlend));
+            }
         }
-        if (radius > 38.0) {
-            float mtnBlend = smoothstep(38.0, 56.0, radius);
-            vec3 weights = pow(abs(n), vec3(3.0));
+        if (mountain > 0.0) {
+            vec3 weights = pow(abs(geometricNormal), vec3(3.0));
             weights /= max(.001, dot(weights, vec3(1.0)));
             vec3 q = p * .085;
             vec3 q2 = p * .032 + vec3(.41, .17, .63);
@@ -308,7 +337,8 @@ void main() {
             if (survey > 0.0) surface = texture(cliffMaterials, vec3(.5 + p.xz / mountainMapSpan, 1.0));
             float exposedSlope = 1.0 - smoothstep(.52, .92, geometricNormal.y);
             float detailStrength = mix(.68, mix(.36, .85, exposedSlope) * (1.0 - .70 * surface.a), survey);
-            n = normalize(mix(n, triplanarNormal(cliffNormal, q, n, weights, detailStrength), mtnBlend));
+            vec3 rockNormal = triplanarNormal(cliffNormal, q, geometricNormal, weights, detailStrength);
+            n = normalize(mix(n, rockNormal, mountain));
 
             // Realistic Alpine snowline: settles on gentler ledges & upper couloirs, bare granite on steep crags
             float snowHeight = p.y + 4.2 * sin(p.x * .13 + p.z * .08) + 9.5 * strata + 4.5 * (microRidge - .5);
@@ -320,19 +350,34 @@ void main() {
                                   smoothstep(-.008, .035, sunDirection.y);
             vec3 snowCol = mix(vec3(.66, .76, .92), vec3(1.03, .82, .67), sunsetWarmth)
                           * (.84 + .32 * strata);
-            float tundra = (1.0 - smoothstep(20.0, 40.0, p.y)) * smoothstep(.39, .89, geometricNormal.y);
             vec3 exposed = mix(granite, mix(granite * vec3(1.20, 1.06, .91), meadowCol * vec3(.76, .93, .69), tundra), daylight);
             vec3 alpineCol = mix(exposed, snowCol, snow);
             if (survey > 0.0) {
                 float grains = dot(rock, vec3(.2126, .7152, .0722));
-                vec3 surveyColor = surface.rgb * mix(1.0, .81 + .44 * smoothstep(.06, .50, grains), 1.0 - .80 * surface.a);
+                float exposedRock = (1.0 - surface.a) * exposedSlope;
+                float relief = mix(.78, 1.18, smoothstep(.055, .34, grains));
+                vec3 surveyColor = surface.rgb * mix(1.0, relief, .32 + .56 * exposedRock);
                 alpineCol = mix(alpineCol, surveyColor, survey);
                 snow *= 1.0 - survey;
             }
-            base = mix(base, alpineCol, mtnBlend);
-            rough = mix(rough, mix(.82, .36, snow), mtnBlend);
-            f0 = mix(f0, mix(.035, .06, snow), mtnBlend);
+            base = mix(base, alpineCol, mountain);
+            rough = mix(rough, mix(.82, .36, snow), mountain);
+            f0 = mix(f0, mix(.035, .06, snow), mountain);
         }
+    } else if (material == 28) {
+        vec2 leaf = texcoord;
+        float margin = abs(leaf.x - .5) * 2.0;
+        float veins = leaf.y * 6.8 - margin * 1.25;
+        float twigs = 1.0 - smoothstep(.032, .092 + fwidth(veins), abs(fract(veins) - .5));
+        float rib = 1.0 - smoothstep(.013, .036 + fwidth(margin), margin);
+        vec2 sampleUV = (vec2(480.0, 1333.0) + vec2(15.0, 19.0) * leaf) / 2048.0;
+        vec3 flecks = texture(floorMap, vec3(sampleUV, 0.0)).rgb;
+        float pigment = smoothstep(.026, .38, dot(flecks, vec3(.2126, .7152, .0722)));
+        vec3 orange = mix(vec3(.084, .024, .006), vec3(.38, .107, .018), smoothstep(.08, .56, tint));
+        base = mix(orange, vec3(.48, .33, .046), smoothstep(.48, .94, tint));
+        base *= (.53 + .54 * pigment + .13 * rib + .07 * twigs) * (1.0 - .24 * pow(margin, 3.0));
+        rough = mix(.84, .69, pigment);
+        sss = .16;
     } else if (material == 1 || material == 8 || material == 15) {
         vec3 deepGreen = vec3(.042, .096, .032);
         vec3 olive     = vec3(.110, .180, .042);
@@ -351,7 +396,8 @@ void main() {
         // surrounding meadow without turning into ink-like lines.
         ao = mix(.48, 1.0, pow(h, .56));
         base *= mix(.72, 1.08, h);
-        float rib = exp(-pow((texcoord.x - .5) * (material == 15 ? 23.0 : 14.0), 2.0));
+        float midrib = (texcoord.x - .5) * (material == 15 ? 23.0 : 14.0);
+        float rib = exp(-midrib * midrib);
         float lengthFiber = sin(texcoord.x * 43.0 + .7 * sin(6.0 * h));
         base *= .92 + .08 * rib + .036 * lengthFiber;
         vec3 bladeSide = cross(n, vec3(0,1,0));
@@ -523,13 +569,17 @@ void main() {
         float innerFace = smoothstep(-.1, .65, dot(n, toCenter));
         // Darken soot on inner heat-exposed stone faces & ground base contact
         base = pitCol * mix(.88, .44, innerFace * smoothstep(.05, .32, p.y));
-        ao = mix(.38, 1.0, smoothstep(.01, .16, p.y));
+        ao = mix(.59, 1.0, smoothstep(.035, .18, p.y));
         rough = clamp(.66 + .18 * innerFace + .12 * pitCol.g, .62, .92);
         f0 = .04;
     } else if (material == 10) {
         // Ash & hot cinder bed inside the firepit
-        vec3 ashTex = sampleNoTile(floorMap, p.xz * 2.2, .52);
-        float centerHeat = smoothstep(.92, .12, radius);
+        vec2 ashUV = p.xz * 2.2;
+        vec2 rotatedAshUV = mat2(.80, -.60, .60, .80) * (ashUV * .52) + vec2(.37, .71);
+        float ashBlend = smoothstep(.22, .78, texture(noiseAtlas, vec3(ashUV * .16, .25)).g) * .48;
+        vec3 ashTex = mix(texture(floorMap, vec3(ashUV, 0.0)).rgb,
+                          texture(floorMap, vec3(rotatedAshUV, 0.0)).rgb, ashBlend);
+        float centerHeat = 1.0 - smoothstep(.12, .92, radius);
         base = vec3(.045, .040, .038) * (.6 + .8 * ashTex.r);
         float emberVein = charFissure(p.xz * 14.0) * smoothstep(.38, .62, texture(noiseAtlas, vec3(p.xz * 2.8, .3)).g);
         float pulse = .80 + .25 * sin(clockTime * 3.1 + p.x * 9.0 - p.z * 7.0);
@@ -538,7 +588,7 @@ void main() {
     } else {
         // Material 7: Incandescent jagged charcoal embers
         float fissure = texture(barkMap, p.xz * 2.8 + vec2(p.y * 1.4)).r;
-        float coreHeat = smoothstep(.88, .08, radius);
+        float coreHeat = 1.0 - smoothstep(.08, .88, radius);
         base = vec3(.022, .016, .014);
         float glow = smoothstep(.04, .32, fissure) * (.35 + .95 * coreHeat) * (.45 + .75 * tint);
         float pulse = flicker(clockTime * .85 + tint * 5.0);
@@ -569,44 +619,64 @@ void main() {
         rough = mix(rough, .95, charMask);
     }
 
-    float wet = surfaceWetness * (foliage ? .59 : .88);
-    float pooled = 0.0;
-    if (material == 0 && radius < 17.0 && wet > .001) {
-        float soil = texture(noiseAtlas, vec3(p.xz * .84 + .25, .53)).g;
-        float flats = smoothstep(.953, .997, geometricNormal.y);
-        pooled = wet * flats * smoothstep(.40, .69, soil) * (1.0 - roots * .89) * smoothstep(1.3, 2.3, radius);
+    if (surfaceWetness > .001) {
+        float wet = surfaceWetness * (foliage ? .59 : .88);
+        float porosity = foliage ? .16 : .54;
+        float film = wet * smoothstep(.25, .94, geometricNormal.y) * .52;
+        if (material == 0) {
+            porosity = mix(.37, groundPorosity, 1.0 - smoothstep(38.0, 56.0, radius));
+            if (radius < 25.0) {
+                float soil = texture(noiseAtlas, vec3(p.xz * .84 + .25, .53)).g;
+                float flats = smoothstep(.91, .996, geometricNormal.y);
+                float retained = smoothstep(.29, .65, soil) * flats * (1.0 - .85 * roots);
+                film = mix(film, wet * retained * smoothstep(1.3, 2.3, radius),
+                           1.0 - smoothstep(16.0, 25.0, radius));
+            }
+        }
+        base *= 1.0 - wet * (.10 + .46 * porosity) - .12 * film;
+        float wetRoughness = foliage ? .43 : mix(.42, .22, film);
+        rough = mix(rough, wetRoughness, .38 * wet + .59 * film);
+        f0 = mix(f0, .0204, film);
+        n = normalize(mix(n, geometricNormal, .58 * film));
     }
-    base *= 1.0 - wet * .35 - pooled * .17;
-    float wetRoughness = material == 12 ? .47 : (foliage ? .43 : .31);
-    rough = mix(rough, wetRoughness, wet * .72 + pooled * .22);
-
     // Integrate the four radiance lobes reduced from the visible flame.
     vec3 fireEnergy = texelFetch(fireLights, ivec2(4, 1), 0).rgb;
     vec3 dFire = firePos - p;
-    float d2Fire = dot(dFire, dFire);
-    float vis = d2Fire < 529.0 ? shadowAt(p, geometricNormal) : 1.0;
+    float fireDistance2 = dot(dFire, dFire);
     vec3 fireLit = vec3(0.0);
-    for (int i = 0; i < 4; ++i) {
-        vec4 source = texelFetch(fireLights, ivec2(i, 0), 0);
-        vec3 delta = source.xyz - p;
-        float d2 = dot(delta, delta);
-        vec3 l = delta * inversesqrt(max(d2, .001));
-        vec3 energy = texelFetch(fireLights, ivec2(i, 1), 0).rgb;
-        vec3 incident = energy * mix(11.0, 7.4, daylight) / (.18 + source.w + d2);
-        float transmission = sss * (.45 * max(dot(-n,l), .0) + .7 * pow(max(dot(v,-l), .0), 4.0));
-        fireLit += incident * (diffuseBRDF(base,n,v,l,rough,f0) + vec3(ggxSpec(n,v,l,rough,f0)) + base * transmission / PI);
-    }
-    fireLit *= vis;
+    vec3 groundBounce = vec3(0.0);
+    if (fireDistance2 < 1024.0 && (hearthGlow > 0.0 || any(greaterThan(fireEnergy, vec3(0.0))))) {
+        float localLight = 1.0 - smoothstep(324.0, 1024.0, fireDistance2);
+        float vis = fireDistance2 < 529.0 ? shadowAt(p, geometricNormal) : 1.0;
+        vis = mix(vis, 1.0, smoothstep(361.0, 529.0, fireDistance2));
+        for (int i = 0; i < 4; ++i) {
+            vec4 source = texelFetch(fireLights, ivec2(i, 0), 0);
+            vec3 delta = source.xyz - p;
+            float d2 = dot(delta, delta);
+            vec3 l = delta * inversesqrt(max(d2, .001));
+            vec3 energy = texelFetch(fireLights, ivec2(i, 1), 0).rgb;
+            vec3 incident = energy * mix(11.0, 7.4, daylight) / (.18 + source.w + d2);
+            float transmission = sss * (.45 * max(dot(-n,l), .0) + .7 * pow(max(dot(v,-l), .0), 4.0));
+            fireLit += incident * (diffuseBRDF(base,n,v,l,rough,f0) + vec3(ggxSpec(n,v,l,rough,f0)) + base * transmission / PI);
+        }
+        fireLit *= vis;
 
-    // Low ember bed bounce lighting (warms inner stone ring, underside of logs & foreground soil)
-    vec3 dEmb = emberPos - p;
-    float d2Emb = dot(dEmb, dEmb);
-    vec3 lEmb = dEmb * inversesqrt(max(d2Emb, 1e-4));
-    vec3 embRad = vec3(7.5, 1.6, .16) * hearthGlow * (.94 + .08 * sin(clockTime * 5.2)) / (.40 + d2Emb * 1.75);
-    // The ember bed stays inside the ring; it cannot illuminate through the stones.
-    float embVis = mix(vis * .35, 1.0, 1.0 - smoothstep(.58, 1.05, radius));
-    float embDiff = max(dot(n, lEmb), 0.0) + sss * .35 * max(dot(-n, lEmb), 0.0);
-    fireLit += base * embRad * embVis * embDiff / PI;
+        // Keep the ember bed behind the stones as the flame dies down.
+        vec3 dEmb = emberPos - p;
+        float d2Emb = dot(dEmb, dEmb);
+        vec3 lEmb = dEmb * inversesqrt(max(d2Emb, 1e-4));
+        vec3 embRad = vec3(7.5, 1.6, .16) * hearthGlow * (.94 + .08 * sin(clockTime * 5.2)) / (.40 + d2Emb * 1.75);
+        float embVis = mix(vis * .35, 1.0, 1.0 - smoothstep(.58, 1.05, radius));
+        float embDiff = max(dot(n, lEmb), 0.0) + sss * .35 * max(dot(-n, lEmb), 0.0);
+        fireLit = (fireLit + base * embRad * embVis * embDiff / PI) * localLight;
+
+        // A broad patch of lit soil returns warm light to the outside of the
+        // stones and softens the shadows near the hearth. Its reach falls
+        // off faster than direct light as the receiver leaves the patch.
+        float bounceFalloff = 1.0 / (1.0 + .32 * radius * radius + 2.8 * p.y * p.y);
+        float groundView = .22 + .78 * (.5 - .5 * geometricNormal.y);
+        groundBounce = fireEnergy * vec3(.22, .21, .18) * (bounceFalloff * groundView * localLight);
+    }
 
     float moonVis = 1.0;
     if (dot(directLight, vec3(1.0)) > .035) moonVis = moonVisibility(p, geometricNormal);
@@ -617,7 +687,7 @@ void main() {
         vec3 horizon = skyIrradiance(normalize(vec3(-n.x, .24, -n.z)));
         skyFill = max(skyFill, horizon * .42 + vec3(.012, .018, .007));
     }
-    vec3 bounce = fireEnergy * .023 * exp(-radius * .65) * max(.12, n.y * .5 + .5);
+    vec3 bounce = groundBounce + fireEnergy * .023 * exp(-radius * .65) * max(.12, n.y * .5 + .5);
     float reflected = environmentReflectance(f0, rough, dot(n, v));
     vec3 reflectedSky = sampleSkyLighting(reflect(-v, n), true, rough);
     vec3 ambient = (base * (skyFill + bounce) * (1.0 - f0) + reflectedSky * reflected) * ao;

@@ -125,11 +125,14 @@ void main() {
     float z = viewDepth(depth);
     if (!mirrorView && depth <= .999999) {
         vec3 p = vec3((uv * 2.0 - 1.0) * z / projection, z);
-        vec3 ambient = texture(ambientLight, uv).rgb;
-        vec3 fire = texture(directFireLight, uv).rgb;
-        float ao = filteredAO(uv, p.z);
-        float contact = (p.z < 35.0 && dot(fire, vec3(1.0)) > .004) ? contactVisibility(uv, p) : 1.0;
-        scene = max(scene - ambient * (1.0 - ao) - fire * (1.0 - contact), vec3(0.0));
+        if (z < 65.0)
+            scene -= texture(ambientLight, uv).rgb * (1.0 - filteredAO(uv, z));
+        if (z < 35.0) {
+            vec3 fire = texture(directFireLight, uv).rgb;
+            if (dot(fire, vec3(1.0)) > .004)
+                scene -= fire * (1.0 - contactVisibility(uv, p));
+        }
+        scene = max(scene, vec3(0.0));
     }
     vec4 fog = filteredAtmosphere(uv, z);
     color = vec4(scene * fog.a + fog.rgb, 1.0);

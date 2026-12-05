@@ -48,20 +48,6 @@ vec3 linearToSRGB(vec3 x) {
                greaterThan(x, vec3(.0031308)));
 }
 
-// Gentle FidelityFX-style Contrast-Adaptive Micro-Sharpening for crisp grass, bark & ridges
-vec3 microSharpen(vec2 uv, float amount) {
-    vec2 px = 1.0 / resolution;
-    vec3 c = texture(frame, uv).rgb;
-    vec3 n = texture(frame, uv + vec2(0.0, px.y)).rgb;
-    vec3 s = texture(frame, uv - vec2(0.0, px.y)).rgb;
-    vec3 e = texture(frame, uv + vec2(px.x, 0.0)).rgb;
-    vec3 w = texture(frame, uv - vec2(px.x, 0.0)).rgb;
-    vec3 mn = min(c, min(min(n, s), min(e, w)));
-    vec3 mx = max(c, max(max(n, s), max(e, w)));
-    vec3 sharp = clamp(c + (c * 4.0 - (n + s + e + w)) * amount, mn * .82, mx * 1.18);
-    return max(sharp, vec3(0.0));
-}
-
 float ditherHash(vec2 p) {
     vec3 p3 = fract(vec3(p.xyx) * .1031);
     p3 += dot(p3, p3.yzx + 33.33);
@@ -70,7 +56,7 @@ float ditherHash(vec2 p) {
 
 void main() {
     vec2 uv = gl_FragCoord.xy / resolution;
-    vec3 hdr = microSharpen(uv, .0);
+    vec3 hdr = texture(frame, uv).rgb;
     vec3 bloom = texture(bloomTex, uv).rgb;
     hdr += bloom * .16;
 

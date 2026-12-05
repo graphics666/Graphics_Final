@@ -40,7 +40,7 @@ struct MountainSurface {
     float forestCover(float x, float z) const;
 };
 
-std::vector<Vertex> makeLandscape(size_t& shadowVertices, const std::filesystem::path& scannedRocks,
+std::vector<Vertex> makeLandscape(size_t& meadowStart, size_t& meadowEnd, const std::filesystem::path& scannedRocks,
                                   const std::filesystem::path& saplings, const std::filesystem::path& matureFirs,
                                   const MountainSurface& surface,
                                   std::vector<TreeWindRange>& trees);

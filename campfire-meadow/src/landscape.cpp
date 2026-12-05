@@ -132,7 +132,8 @@ enum Material {
     MatureFirBark = 19,
     SageStem = 25,
     SageLeaf = 26,
-    ForbStem = 27
+    ForbStem = 27,
+    FallenLeaf = 28
 };
 
 struct RockVertex {
@@ -791,6 +792,50 @@ struct Builder {
         }
     }
 
+    void fallenLeaves() {
+        constexpr std::array<float, 9> stations{0.f, .13f, .27f, .41f, .55f, .69f, .82f, .92f, 1.f};
+        constexpr std::array<float, 5> lanes{-1.f, -.52f, 0.f, .52f, 1.f};
+        std::mt19937 scatter(28371);
+        auto draw = [&] { return std::generate_canonical<float, 24>(scatter); };
+        // Use the terrain mesh's actual near-field triangles for contact.
+        auto bedHeight = [](float x, float z) {
+            constexpr float spacing = .16f;
+            float x0 = floorf(x / spacing) * spacing, z0 = floorf(z / spacing) * spacing;
+            float u = (x - x0) / spacing, v = (z - z0) / spacing;
+            float right = groundHeight(x0 + spacing, z0), far = groundHeight(x0, z0 + spacing);
+            if (u + v <= 1.f)
+                return (1.f - u - v) * groundHeight(x0, z0) + u * right + v * far;
+            return (u + v - 1.f) * groundHeight(x0 + spacing, z0 + spacing)
+                 + (1.f - v) * right + (1.f - u) * far;
+        };
+        for (int i = 0; i < 885; ++i) {
+            float ring = 7.7f * sqrtf(draw()), azimuth = 2.f * pi * draw();
+            float x = ring * cosf(azimuth), z = ring * sinf(azimuth);
+            float pockets = noise(.92f * x + 7.1f, .92f * z - 3.2f);
+            float density = (.43f + .73f * smooth(.27f, .71f, pockets)) * (1.f - .56f * smooth(5.f, 7.7f, ring));
+            if (ring < 1.45f || draw() > density) continue;
+            float angle = 2.f * pi * draw();
+            Vec3 along{cosf(angle), 0.f, sinf(angle)}, across{-along.z, 0.f, along.x};
+            float length = .032f + .076f * draw() * draw();
+            float width = (.24f + .20f * draw()) * length;
+            float curl = .08f + .41f * draw() * draw();
+            float twist = .7f * (draw() - .5f);
+            float sideCurl = draw() - .5f;
+            float hue = draw();
+            auto blade = [&](float t, float u) {
+                float profile = powf(std::max(.008f, sinf(pi * powf(t, .77f))), .78f);
+                float margin = u * u * (.89f + .11f * sinf(t * 48.f + 1.8f * u + angle));
+                Vec3 point = Vec3{x, 0.f, z} + along * ((t - .5f) * length)
+                           + across * (width * (u * profile + twist * .28f * t * t));
+                float tip = smooth(.42f, 1.f, t);
+                float lift = curl * tip * tip + margin * profile * (.115f + sideCurl * u * .19f);
+                point.y = bedHeight(point.x, point.z) + .0028f + length * lift;
+                return point;
+            };
+            plantRibbon(stations, lanes, FallenLeaf, hue, blade, [](float t, Vec3) { return t; });
+        }
+    }
+
     template <typename HeightUV>
     void flowerStalk(Vec3 base, Vec3 tip, Vec3 bend, float radius, float hue, HeightUV heightUV) {
         Vec3 axis = Normalize(tip - base);
@@ -1323,8 +1368,13 @@ float MountainSurface::forestCover(float x, float z) const {
 
 float groundHeight(float x, float z) {
     float r = hypotf(x, z);
-    // Gentle dirt collar sealing the stone firepit ring cleanly into the meadow floor
-    float pitCollar = .082f * smooth(1.65f, 1.02f, r) * smooth(.58f, .92f, r);
+    float pitCollar = 0.f;
+    if (r < 1.78f) {
+        // Let soil accumulate between the stones and grade into the clearing.
+        float soil = noise(x * 4.1f + 2.f, z * 4.1f - .8f);
+        float collarRadius = r + .10f * (soil - .5f);
+        pitCollar = (.115f + .026f * soil) * smooth(1.73f, 1.02f, collarRadius) * smooth(.59f, .97f, r);
+    }
     float pitBowl   = -.035f * smooth(.82f, .25f, r);
     float ground    = (fbm(x * .11f, z * .11f) - .48f) * .62f * smooth(1.6f, 8.5f, r)
                     + (noise(x * .34f, z * .34f) - .5f) * .12f * smooth(1.5f, 5.f, r);
@@ -1393,7 +1443,7 @@ float groundHeight(float x, float z) {
     return pitCollar + pitBowl + ground + height;
 }
 
-std::vector<Vertex> makeLandscape(size_t& shadowVertices, const std::filesystem::path& scannedRocks,
+std::vector<Vertex> makeLandscape(size_t& meadowStart, size_t& meadowEnd, const std::filesystem::path& scannedRocks,
                                   const std::filesystem::path& saplings, const std::filesystem::path& matureFirs,
                                   const MountainSurface& surface,
                                   std::vector<TreeWindRange>& trees) {
@@ -1401,9 +1451,11 @@ std::vector<Vertex> makeLandscape(size_t& shadowVertices, const std::filesystem:
     b.v.reserve(4600000);
     b.terrain();
     b.hearth(loadScannedRocks(scannedRocks));
-    shadowVertices = b.v.size();
+    b.fallenLeaves();
+    meadowStart = b.v.size();
     b.meadow();
     b.wildflowers();
+    meadowEnd = b.v.size();
     b.forest(loadFirs(saplings), loadFirs(matureFirs), surface);
     b.understory();
     trees = std::move(b.trees);

@@ -65,12 +65,16 @@ void main() {
     vec3 center = origin + mod(span * random + travel - origin, span);
     vec3 toDrop = center - eye;
     float range = length(toDrop);
+    float viewZ = dot(toDrop, frontAxis);
+    if (range <= .65 || range >= 18.0 || viewZ < clipRange.x - .12) {
+        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+        return;
+    }
     vec3 ray = toDrop / max(range, .001);
     vec3 motion = velocity - ray * dot(ray, velocity);
     vec3 axis = motion / max(length(motion), .001);
     vec3 lateral = cross(axis, -ray);
     lateral /= max(length(lateral), .001);
-    float viewZ = dot(toDrop, frontAxis);
     float pixelWidth = 2.0 * max(viewZ, .05) / (resolution.y * projection.y);
     float halfWidth = max(radius, pixelWidth * .81);
     float halfLength = max(radius + length(motion) * .0083, halfWidth);

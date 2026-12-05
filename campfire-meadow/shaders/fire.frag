@@ -27,6 +27,10 @@ float hash(vec2 p) {
     return fract(52.9829189 * fract(dot(p, vec2(.06711056, .00583715))));
 }
 
+float viewDepth(float depth) {
+    return clipRange.x * clipRange.y / (clipRange.y - depth * (clipRange.y - clipRange.x));
+}
+
 float hg(float g, float mu) {
     float g2 = g * g;
     return (1.0 - g2) / (12.56637 * pow(max(.02, 1.0 + g2 - 2.0 * g * mu), 1.5));
@@ -78,8 +82,8 @@ void main() {
     }
     vec2 screen = (uv * 2.0 - 1.0) / projection;
     vec3 rd = normalize(frontAxis + screen.x * rightAxis + screen.y * upAxis);
-    float depth = texture(sceneDepth, uv).r;
-    float opaque = clipRange.x * clipRange.y / (clipRange.y - depth * (clipRange.y - clipRange.x)) / dot(rd, frontAxis);
+    float rayZ = dot(rd, frontAxis);
+    float opaque = viewDepth(texture(sceneDepth, uv).r) / rayZ;
     vec3 invRay = mix(vec3(-1.0), vec3(1.0), greaterThanEqual(rd, vec3(0.0))) / max(abs(rd), vec3(1e-5));
 
     vec3 lightCenter = texelFetch(fireLights, ivec2(4, 0), 0).xyz;
@@ -87,8 +91,9 @@ void main() {
     vec3 airGlow = vec3(0.0);
     vec2 air = intersectBox(vec3(-4.8, 0.0, -4.8), vec3(4.8, 4.6, 4.8), invRay, opaque);
     if (air.y > air.x) {
-        const int airSteps = 22;
-        float stepSize = (air.y - air.x) / float(airSteps);
+        float airLength = air.y - air.x;
+        int airSteps = int(clamp(ceil(airLength * 6.0), 6.0, 22.0));
+        float stepSize = airLength / float(airSteps);
         float t = air.x + stepSize * (.15 + .75 * hash(gl_FragCoord.xy + 19.3));
         for (int i = 0; i < airSteps; ++i, t += stepSize) {
             vec3 p = eye + rd * t;
@@ -184,6 +189,33 @@ void main() {
             radiance += trans * (flame.rgb + sigmaSmoke * smokeLight) * ((1.0 - transmitted) / sigma);
             trans *= transmitted;
             if (trans < .006) break;
+        }
+    }
+    // A few samples locate the hot part of the updraft for background shimmer.
+    vec2 heatRange = intersectBox(vec3(-1.65, .45, -1.65), vec3(1.65, 3.7, 1.65), invRay, volume.y);
+    heatRange.x = max(heatRange.x, volume.x);
+    if (heatRange.y > heatRange.x && trans > .015) {
+        float spacing = (heatRange.y - heatRange.x) / 3.0;
+        float heatDepth = 0.0, heatColumn = 0.0;
+        for (int i = 0; i < 3; ++i) {
+            float t = heatRange.x + (float(i) + .5) * spacing;
+            vec3 p = eye + rd * t;
+            float density = textureLod(fluidField, (p - fluidMin) * fluidScale, 0.0).r;
+            float hot = smoothstep(.45, 1.1, p.y) * (1.0 - smoothstep(1.5, 3.7, p.y));
+            hot *= 1.0 - smoothstep(.85, 1.65, length(p.xz));
+            float heat = min(density, 1.0) * hot * spacing;
+            heatDepth += heat * t;
+            heatColumn += heat;
+        }
+        if (heatColumn > .012) {
+            float t = heatDepth / heatColumn;
+            vec3 hotAir = eye + rd * t;
+            vec3 flow = hotAir * vec3(4.1, 2.6, 4.1) - vec3(.08, 1.4, .04) * fluidTime;
+            vec2 refraction = textureLod(smokeNoise, flow, 0.0).rg * 2.0 - 1.0;
+            float strength = smoothstep(.012, .47, heatColumn) * hearthGlow;
+            vec2 shifted = uv + refraction * projection * (.007 * strength / max(t, .8));
+            float behind = viewDepth(texture(sceneDepth, shifted).r) - t * rayZ;
+            back = mix(back, texture(scenery, shifted).rgb, smoothstep(.035, .24, behind));
         }
     }
     color = vec4(radiance + trans * back + airGlow * (.35 + .65 * trans), 1.0);

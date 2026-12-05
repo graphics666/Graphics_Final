@@ -107,7 +107,7 @@ void main() {
     vec2 drift = vec2(.010, .005) * windStrength * clockTime;
     int steps = int(clamp(13.0 + .113 * distance, 13.0, 42.0));
     float trans = 1.0;
-    vec3 scatter = vec3(0.0);
+    float litScatter = 0.0;
     float prev = start;
     for (int i = 1; i <= steps; ++i) {
         float f = float(i) / float(steps);
@@ -118,19 +118,24 @@ void main() {
         vec3 noiseUVW = vec3(p.xz * .019 - drift, p.y * .052);
         float clouds = textureLod(noiseAtlas, noiseUVW, 0.0).g;
         float basin = smoothstep(5.0, 41.0, length(p.xz));
-        float mist = exp(-height / 5.4) * basin * (.27 + .93 * clouds * clouds);
+        float mistTop = mix(3.3, 7.2, clouds);
+        float mist = exp(-height / mistTop) * basin * (.21 + 1.15 * clouds * clouds);
         float haze = mix(.00245, .00173, day) * exp(-height / 57.0);
         float wetAir = .00360 * skyWeather.y * exp(-height / 25.0);
         float sigma = haze + wetAir + mist * (.0023 + .0062 * skyWeather.y + .0026 * goldenHour);
         float stepT = exp(-sigma * (next - prev));
-        float lit = castShadows ? visibility(shadowStart + shadowRay * t, taps) : 1.0;
-        if (castClouds && p.y < cloudShadow.y) {
-            vec2 cloudUV = clamp(cloudStart + cloudRay * t, 0.0, 1.0);
-            lit *= 1.0 - cloudShadow.z * textureLod(skyLighting, vec3(cloudUV, 10.0), 0.0).r;
+        if (castShadows) {
+            float lit = visibility(shadowStart + shadowRay * t, taps);
+            if (castClouds && p.y < cloudShadow.y) {
+                vec2 cloudUV = clamp(cloudStart + cloudRay * t, 0.0, 1.0);
+                lit *= 1.0 - cloudShadow.z * textureLod(skyLighting, vec3(cloudUV, 10.0), 0.0).r;
+            }
+            litScatter += trans * (1.0 - stepT) * lit;
         }
-        scatter += trans * (1.0 - stepT) * (ambient + beam * lit);
         trans *= stepT;
         prev = next;
     }
+    float opacity = 1.0 - trans;
+    vec3 scatter = ambient * opacity + beam * (castShadows ? litScatter : opacity);
     color = vec4(scatter, trans);
 }
