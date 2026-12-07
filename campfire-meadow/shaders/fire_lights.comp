@@ -22,13 +22,15 @@ void main() {
         ivec3 cell = ivec3(i % grid.x, (i / grid.x) % grid.y, i / (grid.x * grid.y));
         vec3 uv = (vec3(cell) + .5) / vec3(grid);
         vec3 p = mix(flameMin, flameMax, uv);
-        vec3 emission = textureLod(flameField, uv, 0.0).rgb;
+        float lobeWeight = 1.0;
         if (lobe < 4) {
             // Overlap lobes to avoid a jump as a bright feature crosses the fire center.
             vec2 quadrant = vec2((lobe & 1) == 0 ? -1.0 : 1.0, lobe < 2 ? -1.0 : 1.0);
             vec2 blend = smoothstep(-.38, .38, p.xz * quadrant);
-            emission *= blend.x * blend.y;
+            lobeWeight = blend.x * blend.y;
+            if (lobeWeight == 0.0) continue;
         }
+        vec3 emission = textureLod(flameField, uv, 0.0).rgb * lobeWeight;
         float luminance = dot(emission, vec3(.2126, .7152, .0722));
         sum += emission;
         moment += p * luminance;
