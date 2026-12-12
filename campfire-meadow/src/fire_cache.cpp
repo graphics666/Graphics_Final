@@ -4,6 +4,7 @@
 #include <stdexcept>
 
 FireCache::~FireCache() {
+    if (prefetch.valid()) prefetch.wait();
     if (decoder) CloseDecompressor(decoder);
     glDeleteTextures(GLsizei(textures.size()), textures.data());
 }
@@ -72,15 +73,29 @@ void FireCache::Seek(float seconds) {
     if (loaded[currentSlot] != frame) Upload(currentSlot, frame);
     int next = (frame + 1) % count;
     if (loaded[1 - currentSlot] != next) Upload(1 - currentSlot, next);
+
+    // Both texture uploads have consumed the staging buffer. Decode one
+    // frame ahead while the render thread draws the current pair.
+    if (count > 2 && !prefetch.valid())
+        prefetch = std::async(&FireCache::Decode, this, (next + 1) % count);
 }
 
-void FireCache::Upload(int slot, int frame) {
+int FireCache::Decode(int frame) {
     packed.resize(size_t(offsets[frame + 1] - offsets[frame]));
+    file.clear();
     file.seekg(std::streamoff(offsets[frame]));
     file.read(reinterpret_cast<char*>(packed.data()), std::streamsize(packed.size()));
     SIZE_T bytes = 0;
     if (!file || !Decompress(decoder, packed.data(), packed.size(), unpacked.data(), unpacked.size(), &bytes) ||
-        bytes != unpacked.size())
+        bytes != unpacked.size()) return -1;
+    return frame;
+}
+
+void FireCache::Upload(int slot, int frame) {
+    // Join before accessing the shared decoder or buffers. Seeking or dropping
+    // frames can bypass the prediction, in which case decode the exact frame.
+    int ready = prefetch.valid() ? prefetch.get() : -1;
+    if (ready != frame && Decode(frame) != frame)
         throw std::runtime_error("Cannot decode campfire frame");
 
     glBindTexture(GL_TEXTURE_3D, textures[slot]);

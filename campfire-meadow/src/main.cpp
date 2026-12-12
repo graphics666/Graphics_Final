@@ -821,7 +821,7 @@ std::vector<std::uint32_t> indexLandscape(std::vector<Vertex>& vertices, std::ve
     return indices;
 }
 
-struct MeadowBatch {
+struct MeshBatch {
     int first, count;
     Vec3 center, halfSize;
 
@@ -835,8 +835,8 @@ struct MeadowBatch {
     }
 };
 
-std::vector<MeadowBatch> groupMeadow(std::vector<std::uint32_t>& triangles, const std::vector<Vertex>& vertices,
-                                   size_t first, size_t end) {
+std::vector<MeshBatch> groupMeadow(std::vector<std::uint32_t>& triangles, const std::vector<Vertex>& vertices,
+                                  size_t first, size_t end) {
     struct Tile {
         std::vector<std::uint32_t> indices;
         Vec3 lo, hi;
@@ -857,7 +857,7 @@ std::vector<MeadowBatch> groupMeadow(std::vector<std::uint32_t>& triangles, cons
                    std::max({tile.hi.z, a.z, b.z, c.z})};
         tile.indices.insert(tile.indices.end(), triangles.begin() + i, triangles.begin() + i + 3);
     }
-    std::vector<MeadowBatch> batches;
+    std::vector<MeshBatch> batches;
     batches.reserve(tiles.size());
     // Include the maximum displacement of grass and flowers in land.vert.
     const Vec3 windMargin{.35f, .07f, .17f};
@@ -867,6 +867,32 @@ std::vector<MeadowBatch> groupMeadow(std::vector<std::uint32_t>& triangles, cons
                            (tile.hi - tile.lo) * .5f + windMargin});
         std::copy(tile.indices.begin(), tile.indices.end(), triangles.begin() + first);
         first += tile.indices.size();
+    }
+    return batches;
+}
+
+std::vector<MeshBatch> forestBounds(const std::vector<std::uint32_t>& indices, size_t first,
+                                   const std::vector<Vertex>& vertices, const std::vector<float>& ids,
+                                   const std::vector<std::array<float, 4>>& anchors) {
+    std::vector<MeshBatch> batches;
+    batches.reserve(anchors.size());
+    while (first < indices.size()) {
+        size_t end = first;
+        size_t tree = size_t(ids[indices[first]]);
+        Vec3 lo = vertices[indices[first]].position, hi = lo;
+        do {
+            for (size_t corner = 0; corner < 3; ++corner) {
+                const auto& p = vertices[indices[end + corner]].position;
+                lo = {std::min(lo.x, p.x), std::min(lo.y, p.y), std::min(lo.z, p.z)};
+                hi = {std::max(hi.x, p.x), std::max(hi.y, p.y), std::max(hi.z, p.z)};
+            }
+            end += 3;
+        } while (end < indices.size() && size_t(ids[indices[end]]) == tree);
+        // Bound trunk tilt, branch sway, leaf flutter and the extra bough motion in land.vert.
+        float windMargin = .25f * anchors[tree][3] + .06f;
+        batches.push_back({int(first), int(end - first), (lo + hi) * .5f,
+                           (hi - lo) * .5f + Vec3{windMargin, windMargin, windMargin}});
+        first = end;
     }
     return batches;
 }
@@ -1116,11 +1142,12 @@ void run(GLFWwindow* window, State& state, const fs::path& base, const std::stri
     FireCache fireCache;
     auto firePath = base / "assets/campfire.volume";
     if (!proceduralFire && fs::exists(firePath)) fireCache.Open(firePath);
+    const bool cachedFire = fireCache.Available();
 
     FluidSim fluid;
     fluid.boxMin = {-2.2f, 0.0f, -2.2f};
     fluid.boxMax = { 2.2f, 6.4f,  2.2f};
-    if (!fluid.Init((base / "shaders").string()))
+    if (!fluid.Init((base / "shaders").string(), cachedFire))
         throw std::runtime_error("Could not initialize fluid simulation");
 
     SimParams fluidParams;
@@ -1136,7 +1163,6 @@ void run(GLFWwindow* window, State& state, const fs::path& base, const std::stri
     fluidParams.fireEmission = 1.10f;
     fluidParams.emberCount = 125;
     float fluidTime = 0.f;
-    const bool cachedFire = fireCache.Available();
     if (cachedFire) {
         fluidParams.emberCount = 52;
         fluidParams.lightBounceIterations = 16;
@@ -1202,7 +1228,7 @@ void run(GLFWwindow* window, State& state, const fs::path& base, const std::stri
     glBindVertexArray(mesh);
     glBindBuffer(GL_ARRAY_BUFFER, buffer);
     size_t meadowStart = 0, meadowEnd = 0;
-    std::vector<MeadowBatch> meadowBatches;
+    std::vector<MeshBatch> meadowBatches, forestBatches;
     int total = 0, cachedDirectionalCount = 0;
     {
         std::vector<TreeWindRange> trees;
@@ -1240,6 +1266,7 @@ void run(GLFWwindow* window, State& state, const fs::path& base, const std::stri
         });
         cachedDirectionalCount = int(moving - triangles.begin());
         total = int(triangles.size());
+        forestBatches = forestBounds(triangles, meadowEnd, vertices, ids, anchors);
         glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(vertices.size() * sizeof(Vertex)), vertices.data(), GL_STATIC_DRAW);
         glBindBuffer(elementArrayBuffer, triangleIndices);
         glBufferData(elementArrayBuffer, GLsizeiptr(triangles.size() * sizeof(triangles[0])), triangles.data(), GL_STATIC_DRAW);
@@ -1402,7 +1429,17 @@ void run(GLFWwindow* window, State& state, const fs::path& base, const std::stri
             drawRange(0, int(meadowStart));
             for (const auto& batch : meadowBatches)
                 if (batch.visible(view.eye, sides)) drawRange(batch.first, batch.count);
-            drawRange(meadowEnd, total - int(meadowEnd));
+            // Keep the original index order and combine adjacent visible ranges into one draw.
+            int first = int(meadowEnd), end = first;
+            for (const auto& batch : forestBatches) {
+                if (!batch.visible(view.eye, sides)) continue;
+                if (batch.first != end) {
+                    if (end != first) drawRange(first, end - first);
+                    first = batch.first;
+                }
+                end = batch.first + batch.count;
+            }
+            if (end != first) drawRange(first, end - first);
         };
         auto drawSky = [&](bool reflection, int viewportW, int viewportH) {
             glBindVertexArray(fullscreen);
@@ -1568,6 +1605,17 @@ void run(GLFWwindow* window, State& state, const fs::path& base, const std::stri
             fire.SetVec3("fluidMax", fluid.boxMax);
             fire.SetVec3("flameMin", FluidSim::FlameMin());
             fire.SetVec3("flameMax", FluidSim::FlameMax());
+            if (cachedFire) {
+                // In cached_fire.comp gust stays in [0.46, 1.16]. Pad both
+                // grids by a smoke texel (the coarser grid) for trilinear taps.
+                float top = std::min(fireCache.Max().y, fluid.boxMax.y);
+                float drift = 1.16f * (environment.wind - 1.f) * powf(std::max(top - .16f, 0.f), 1.25f);
+                Vec3 downwind{.090f, 0.f, .044f};
+                Vec3 span = fluid.boxMax - fluid.boxMin;
+                Vec3 pad{span.x / FluidSim::kGridX, span.y / FluidSim::kGridY, span.z / FluidSim::kGridZ};
+                fire.SetVec3("cacheMin", fireCache.Min() + downwind * std::min(drift, 0.f) - pad);
+                fire.SetVec3("cacheMax", fireCache.Max() + downwind * std::max(drift, 0.f) + pad);
+            }
             fire.SetFloat("fluidTime", fluidTime);
             fire.SetFloat("fluidSmokeWeight", fluidParams.smokeDensity);
             fire.SetInt("cachedFire", cachedFire);

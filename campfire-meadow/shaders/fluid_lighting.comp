@@ -7,7 +7,7 @@ layout(binding = 2) uniform sampler3D flameField;
 layout(rgba16f, binding = 0) writeonly uniform image3D u_LightOut;
 
 uniform ivec3 u_LightGridSize;
-uniform int u_Pass; // 0 = seed from blackbody fire emission, 1 = multi-bounce radiative diffusion
+uniform int u_Pass; // 0 seeds the field, subsequent passes diffuse one cell per bounce.
 uniform float u_SmokeDensity;
 uniform vec3 fluidMin, fluidMax, flameMin, flameMax;
 
@@ -25,6 +25,13 @@ void main() {
         imageStore(u_LightOut, gid, vec4(em, smoke));
     } else {
         vec4 seed = texelFetch(u_SeedOrFields, gid, 0);
+        // The stencil cannot carry light more than one layer per pass. Keep
+        // the original smoke in the unlit layers for the next pass's extinction.
+        float flameTop = (flameMax.y - fluidMin.y) / (fluidMax.y - fluidMin.y);
+        if (gid.y >= int(ceil(flameTop * u_LightGridSize.y)) + u_Pass) {
+            imageStore(u_LightOut, gid, seed);
+            return;
+        }
         vec3 selfEm = seed.rgb;
         float smoke = seed.a;
         vec3 accum = texelFetch(u_LightIn, gid, 0).rgb * 0.16;
