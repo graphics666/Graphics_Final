@@ -87,8 +87,8 @@ public:
     Shader csLighting;
     Shader csParticles;
 
-    bool Init(const std::string& shaderDir);
-    bool LoadShaders(const std::string& shaderDir);
+    bool Init(const std::string& shaderDir, bool cachedFire = false);
+    bool LoadShaders(const std::string& shaderDir, bool cachedFire = false);
     void Destroy();
     void Reset();
     void Step(const SimParams& p, float dt, float time);

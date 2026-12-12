@@ -17,6 +17,7 @@ uniform vec3 skyWeights, skyAngles, directLight, shadowDirection;
 uniform vec3 duskSky, stormTint;
 uniform vec3 cloudShadow;
 uniform vec3 fluidMin, fluidMax, flameMin, flameMax;
+uniform vec3 cacheMin, cacheMax;
 uniform float fluidTime, fluidSmokeWeight;
 uniform bool cachedFire, prefilteredSky;
 uniform vec2 skyWeather;
@@ -130,9 +131,13 @@ void main() {
                             (199.9 - dot(eye, shadowDirection)) / 419.9);
     vec3 shadowRay = vec3(dot(rd, lightRight) / 88.0, dot(rd, lightUp) / 88.0, -dot(rd, shadowDirection) / 419.9);
 
-    for (int i = 0; i < 360; ++i) {
+    // Clip only the loop limits. Keep the original step spacing, sample
+    // indices and final partial segment, including for rays starting inside.
+    vec2 activeRange = cachedFire ? intersectBox(cacheMin, cacheMax, invRay, volume.y) : volume;
+    int firstStep = int(clamp((activeRange.x - volume.x) / dt, 0.0, 360.0));
+    for (int i = firstStep; i < 360; ++i) {
         float segmentStart = volume.x + float(i) * dt;
-        if (segmentStart >= volume.y) break;
+        if (segmentStart >= activeRange.y) break;
         float stepLength = min(dt, volume.y - segmentStart);
         float t = segmentStart + stepLength * jitter;
         vec3 p = eye + rd * t;

@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <vector>
 
 class FireCache {
@@ -26,11 +27,13 @@ public:
     Vec3 Max() const { return bounds[1]; }
 
 private:
+    int Decode(int frame);
     void Upload(int slot, int frame);
 
     std::ifstream file;
     std::vector<std::uint64_t> offsets;
     std::vector<std::uint8_t> packed, unpacked;
+    std::future<int> prefetch;
     std::array<Vec3, 2> bounds{};
     std::array<GLuint, 2> textures{};
     std::array<int, 2> loaded{{-1, -1}};

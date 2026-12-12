@@ -24,50 +24,58 @@ GLuint FluidSim::Create3DTexture(int w, int h, int d, GLenum internalFmt, GLenum
     return tex;
 }
 
-bool FluidSim::LoadShaders(const std::string& shaderDir) {
+bool FluidSim::LoadShaders(const std::string& shaderDir, bool cachedFire) {
     bool ok = true;
     ok &= csNoiseGen.LoadCompute(shaderDir + "/noise_gen.comp");
+    ok &= csLighting.LoadCompute(shaderDir + "/fluid_lighting.comp");
+    ok &= csFireLights.LoadCompute(shaderDir + "/fire_lights.comp");
+    ok &= csSmokeTransmission.LoadCompute(shaderDir + "/smoke_transmission.comp");
+    ok &= csParticles.LoadCompute(shaderDir + "/particles.comp");
+    if (cachedFire) return ok && csCachedFire.LoadCompute(shaderDir + "/cached_fire.comp");
+
     ok &= csAdvect.LoadCompute(shaderDir + "/fluid_advect.comp");
     ok &= csForces.LoadCompute(shaderDir + "/fluid_forces.comp");
     ok &= csVorticity.LoadCompute(shaderDir + "/fluid_vorticity.comp");
     ok &= csDivergence.LoadCompute(shaderDir + "/fluid_divergence.comp");
     ok &= csJacobi.LoadCompute(shaderDir + "/fluid_jacobi.comp");
     ok &= csProject.LoadCompute(shaderDir + "/fluid_project.comp");
-    ok &= csLighting.LoadCompute(shaderDir + "/fluid_lighting.comp");
     ok &= csFlame.LoadCompute(shaderDir + "/flame_emission.comp");
-    ok &= csCachedFire.LoadCompute(shaderDir + "/cached_fire.comp");
-    ok &= csFireLights.LoadCompute(shaderDir + "/fire_lights.comp");
-    ok &= csSmokeTransmission.LoadCompute(shaderDir + "/smoke_transmission.comp");
-    ok &= csParticles.LoadCompute(shaderDir + "/particles.comp");
     return ok;
 }
 
-bool FluidSim::Init(const std::string& shaderDir) {
-    if (!LoadShaders(shaderDir)) return false;
+bool FluidSim::Init(const std::string& shaderDir, bool cachedFire) {
+    if (!LoadShaders(shaderDir, cachedFire)) return false;
 
-    csForces.Use();
-    csForces.SetVec3("u_BoxMin", boxMin);
-    csForces.SetVec3("u_BoxMax", boxMax);
-    for (size_t i = 0; i < hearthCrossLogs.size(); ++i) {
-        const auto& wood = hearthCrossLogs[i];
-        std::string index = "[" + std::to_string(i) + "]";
-        csForces.SetVec3(("u_LogBase" + index).c_str(), wood.base);
-        csForces.SetVec3(("u_LogTip" + index).c_str(), wood.tip);
-        csForces.SetVec2(("u_LogRadii" + index).c_str(), wood.radius, wood.tipRadius);
+    if (cachedFire) {
+        // Cached frames supply only density. Embers sample a constant zero velocity.
+        fieldTex[0] = Create3DTexture(kGridX, kGridY, kGridZ, GL_R16F, GL_CLAMP_TO_EDGE);
+        velTex[0] = Create3DTexture(1, 1, 1, GL_RGBA16F, GL_CLAMP_TO_EDGE);
+    } else {
+        csForces.Use();
+        csForces.SetVec3("u_BoxMin", boxMin);
+        csForces.SetVec3("u_BoxMax", boxMax);
+        for (size_t i = 0; i < hearthCrossLogs.size(); ++i) {
+            const auto& wood = hearthCrossLogs[i];
+            std::string index = "[" + std::to_string(i) + "]";
+            csForces.SetVec3(("u_LogBase" + index).c_str(), wood.base);
+            csForces.SetVec3(("u_LogTip" + index).c_str(), wood.tip);
+            csForces.SetVec2(("u_LogRadii" + index).c_str(), wood.radius, wood.tipRadius);
+        }
+        detail3D = Create3DTexture(128, 128, 128, GL_RGBA16F, GL_REPEAT);
+        for (int i = 0; i < 2; ++i) {
+            velTex[i] = Create3DTexture(kGridX, kGridY, kGridZ, GL_RGBA16F, GL_CLAMP_TO_EDGE);
+            fieldTex[i] = Create3DTexture(kGridX, kGridY, kGridZ, GL_RGBA16F, GL_CLAMP_TO_EDGE);
+            pressureTex[i] = Create3DTexture(kGridX, kGridY, kGridZ, GL_R16F, GL_CLAMP_TO_EDGE);
+        }
+        vorticityTex = Create3DTexture(kGridX, kGridY, kGridZ, GL_RGBA16F, GL_CLAMP_TO_EDGE);
+        divergenceTex = Create3DTexture(kGridX, kGridY, kGridZ, GL_R16F, GL_CLAMP_TO_EDGE);
     }
 
     noise3D  = Create3DTexture(128, 128, 128, GL_RGBA16F, GL_REPEAT);
-    detail3D = Create3DTexture(128, 128, 128, GL_RGBA16F, GL_REPEAT);
     curl3D   = Create3DTexture(64,  64,  64,  GL_RGBA16F, GL_REPEAT);
 
-    for (int i = 0; i < 2; ++i) {
-        velTex[i]      = Create3DTexture(kGridX, kGridY, kGridZ, GL_RGBA16F, GL_CLAMP_TO_EDGE);
-        fieldTex[i]    = Create3DTexture(kGridX, kGridY, kGridZ, GL_RGBA16F, GL_CLAMP_TO_EDGE);
-        pressureTex[i] = Create3DTexture(kGridX, kGridY, kGridZ, GL_R16F,    GL_CLAMP_TO_EDGE);
-        lightTex[i]    = Create3DTexture(kLightX, kLightY, kLightZ, GL_RGBA16F, GL_CLAMP_TO_EDGE);
-    }
-    vorticityTex  = Create3DTexture(kGridX, kGridY, kGridZ, GL_RGBA16F, GL_CLAMP_TO_EDGE);
-    divergenceTex = Create3DTexture(kGridX, kGridY, kGridZ, GL_R16F,    GL_CLAMP_TO_EDGE);
+    for (auto& light : lightTex)
+        light = Create3DTexture(kLightX, kLightY, kLightZ, GL_RGBA16F, GL_CLAMP_TO_EDGE);
     flameTex = Create3DTexture(flameWidth, flameHeight, flameWidth, GL_RGBA16F, GL_CLAMP_TO_EDGE);
     lightSeedTex = Create3DTexture(kLightX, kLightY, kLightZ, GL_RGBA16F, GL_CLAMP_TO_EDGE);
     smokeOpticalDepth = Create3DTexture(transmissionWidth, transmissionHeight, transmissionWidth,
@@ -124,12 +132,12 @@ void FluidSim::Generate3DNoiseTextures() {
     glDispatchCompute(128 / 4, 128 / 4, 128 / 4);
     glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
 
-    // Mode 2: Secondary 128^3 Micro-Floret + Crevice AO (F2-F1) + Filigree 2
-    csNoiseGen.SetInt("u_Mode", 2);
-    csNoiseGen.SetInt("u_Size", 128);
-    glBindImageTexture(0, detail3D, 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_RGBA16F);
-    glDispatchCompute(128 / 4, 128 / 4, 128 / 4);
-    glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
+    if (detail3D) {
+        csNoiseGen.SetInt("u_Mode", 2);
+        glBindImageTexture(0, detail3D, 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_RGBA16F);
+        glDispatchCompute(128 / 4, 128 / 4, 128 / 4);
+        glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
+    }
 
     // Mode 1: 64^3 Divergence-Free 3D Curl Velocity
     csNoiseGen.SetInt("u_Mode", 1);
@@ -140,19 +148,20 @@ void FluidSim::Generate3DNoiseTextures() {
 }
 
 void FluidSim::Reset() {
-    float zero4[4] = {0, 0, 0, 0};
-    float zero1 = 0.0f;
+    auto clear = [](GLuint texture) {
+        if (texture) glClearTexImage(texture, 0, GL_RGBA, GL_FLOAT, nullptr);
+    };
     for (int i = 0; i < 2; ++i) {
-        glClearTexImage(velTex[i], 0, GL_RGBA, GL_FLOAT, zero4);
-        glClearTexImage(fieldTex[i], 0, GL_RGBA, GL_FLOAT, zero4);
-        glClearTexImage(pressureTex[i], 0, GL_RED, GL_FLOAT, &zero1);
-        glClearTexImage(lightTex[i], 0, GL_RGBA, GL_FLOAT, zero4);
+        clear(velTex[i]);
+        clear(fieldTex[i]);
+        clear(pressureTex[i]);
+        clear(lightTex[i]);
     }
-    glClearTexImage(vorticityTex, 0, GL_RGBA, GL_FLOAT, zero4);
-    glClearTexImage(divergenceTex, 0, GL_RED, GL_FLOAT, &zero1);
-    glClearTexImage(flameTex, 0, GL_RGBA, GL_FLOAT, zero4);
-    glClearTexImage(lightSeedTex, 0, GL_RGBA, GL_FLOAT, zero4);
-    glClearTexImage(fireLights, 0, GL_RGBA, GL_FLOAT, zero4);
+    clear(vorticityTex);
+    clear(divergenceTex);
+    clear(flameTex);
+    clear(lightSeedTex);
+    clear(fireLights);
     velIdx = fieldIdx = presIdx = 0;
     lightIdx = -1;
 }
@@ -193,16 +202,16 @@ void FluidSim::UpdateCachedLighting(const SimParams& p, const FireCache& cache, 
     csCachedFire.SetFloat("fireActivity", fireActivity);
     csCachedFire.SetFloat("time", time);
 
+    glBindImageTexture(0, GetFieldTex(), 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_R16F);
+    glBindImageTexture(1, flameTex, 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_RGBA16F);
     csCachedFire.SetInt("emitFlames", 0);
     csCachedFire.SetVec3("volumeMin", boxMin);
     csCachedFire.SetVec3("volumeMax", boxMax);
-    glBindImageTexture(0, GetFieldTex(), 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_RGBA16F);
     glDispatchCompute(DivUp(kGridX, 4), DivUp(kGridY, 4), DivUp(kGridZ, 4));
 
     csCachedFire.SetInt("emitFlames", 1);
     csCachedFire.SetVec3("volumeMin", FlameMin());
     csCachedFire.SetVec3("volumeMax", FlameMax());
-    glBindImageTexture(0, flameTex, 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_RGBA16F);
     glDispatchCompute(DivUp(flameWidth, 4), DivUp(flameHeight, 4), DivUp(flameWidth, 4));
     glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
     UpdateFireLights(p);
@@ -240,10 +249,10 @@ void FluidSim::UpdateFireLights(const SimParams& p) {
     glMemoryBarrier(imageBarrier);
 
     lightIdx = -1;
-    csLighting.SetInt("u_Pass", 1);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_3D, lightSeedTex);
     for (int iter = 0; iter < p.lightBounceIterations; ++iter) {
+        csLighting.SetInt("u_Pass", iter + 1);
         int nextL = iter % 2;
         glActiveTexture(GL_TEXTURE1);
         glBindTexture(GL_TEXTURE_3D, GetLightTex());
