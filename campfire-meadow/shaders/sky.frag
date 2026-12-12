@@ -32,6 +32,14 @@ void main() {
                              acos(clamp(d.y, -1.0, 1.0)) / 3.14159265);
             }
             vec3 photo = texture(skies, vec3(coord, float(i))).rgb;
+            if (i == 0) {
+                // Separate neutral cloud highlights from the blue sky. Keep
+                // the low horizon pale where the optical path is longest.
+                float blue = (photo.b - photo.r) / max(photo.b + photo.r, .001);
+                float sky = smoothstep(.08, .35, blue) * smoothstep(.01, .55, rd.y);
+                photo *= mix(vec3(1.55, 1.62, 1.69), vec3(.64, 1.22, 1.95), sky);
+            }
+            if (i == 2) photo *= vec3(1.0, 1.12, 1.38);
             if (i == 1) {
                 float lowSky = exp(-max(rd.y - .15, 0.0) * 5.2);
                 float towardSunset = pow(max(0.0, dot(rd, sunDirection)), 4.8);

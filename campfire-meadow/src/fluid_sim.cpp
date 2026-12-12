@@ -193,6 +193,8 @@ void FluidSim::UpdateCachedLighting(const SimParams& p, const FireCache& cache, 
     glBindTexture(GL_TEXTURE_3D, cache.Current());
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_3D, cache.Next());
+    glActiveTexture(GL_TEXTURE2);
+    glBindTexture(GL_TEXTURE_3D, curl3D);
     csCachedFire.Use();
     csCachedFire.SetVec3("cacheMin", min);
     csCachedFire.SetVec3("cacheMax", max);

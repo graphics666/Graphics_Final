@@ -6,6 +6,8 @@
 
 [夕阳、余晖与雨天的同机位对比](previews/twilight-lighting-comparison.jpg)
 
+[白天、篝火近景与月夜的画面对比](previews/alpine-light-comparison.jpg)中，左列为合并性能优化后的版本（`68d2a14`），右列为新版。每一行使用相同的机位、时间和天气。
+
 | 操作 | 效果 |
 | --- | --- |
 | 在画面内按住鼠标左键拖动 | 环顾四周 |
@@ -37,6 +39,10 @@ build\bin\CampfireMeadow.exe --benchmark
 构建成功后可用 PowerShell 运行 `./packaging/package.ps1`，在 `packaging/dist` 生成便携 ZIP。脚本会检查 x64 程序的 DLL 导入，ZIP 中包含 EXE、着色器、素材与运行说明。
 
 ## 渲染
+
+创建地形时，程序沿八个方向采样山脊高度，估算沟谷里能接收到的天光。林下的天光和落针覆盖量取决于周围树冠的大小及重叠程度。两项结果存入地形顶点，树影仍随风和太阳方向更新。近处的碎石、细枝和石圈额外使用屏幕空间接触阴影。
+
+缓存火焰沿木柴堆的斜面收拢，使用随气流向上移动的卷曲噪声扰动火舌。木柴按纹理方向开裂，朝向火心的裂缝更亮。拖动天气滑杆到暴雨时，裂缝的亮度随火势衰减，炭层和灰烬留在表面。
 
 五张实拍 HDR 天空负责白天、夕阳、日落余晖、夜晚与阴雨的渐变。夕阳随太阳下降，太阳低于地平线时直射光消退，再由蓝紫色的余晖照亮山谷。漫反射辐照度和按 GGX 粗糙度预过滤的反射跟随天空过渡。可运行 `python tools/bake_sky_reflections.py assets` 重新生成反射层。场景使用 4× MSAA、两级方向光阴影、环境遮蔽、接触阴影和 AgX 映射。太阳或月亮的方向变化时更新两级阴影。近处树木随风摆动时重绘树影，并复用近处地形和其他物体的阴影缓存。 [环境反射的分离积分](https://cdn2.unrealengine.com/Resources/files/2013SiggraphPresentationsNotes-26915738.pdf) · [湿材质的受光](https://graphics.stanford.edu/~henrik/papers/egwr99/)
 

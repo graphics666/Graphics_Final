@@ -7,7 +7,7 @@ layout(binding=13) uniform sampler2D obscurance;
 layout(binding=14) uniform sampler2D atmosphere;
 layout(binding=15) uniform sampler2D fireLights;
 uniform vec2 resolution,projection,clipRange;
-uniform vec3 eye,rightAxis,upAxis,frontAxis;
+uniform vec3 eye,rightAxis,upAxis,frontAxis,moonDirection;
 uniform bool mirrorView;
 uniform float waterLevel;
 out vec4 color;
@@ -92,30 +92,27 @@ vec4 filteredAtmosphere(vec2 uv, float z) {
     return sum / max(weights, 1e-18);
 }
 
-// Short rays recover sub-texel grass, pebble and split-wood contacts each frame.
-float contactVisibility(vec2 uv, vec3 p) {
-    vec3 d = texelFetch(fireLights, ivec2(4, 0), 0).xyz - eye;
-    vec3 lightView = vec3(dot(d, rightAxis), dot(d, upAxis), dot(d, frontAxis));
-    vec3 toLight = lightView - p;
-    float lightDist = length(toLight);
-    float reach = min(.65, lightDist - .15);
-    if (reach <= 0.0) return 1.0;
-    vec3 direction = toLight / lightDist;
-    vec3 origin = p + surfaceNormal(uv, p) * .018;
+vec3 toView(vec3 direction) {
+    return vec3(dot(direction, rightAxis), dot(direction, upAxis), dot(direction, frontAxis));
+}
+
+// Use a shorter, finer ray to resolve small daylight contacts below the
+// directional map's texel size. The fire still needs its longer reach.
+float contactShadow(vec3 origin, vec3 direction, float reach, int steps, float thickness) {
     float jitter = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(.06711056, .00583715))));
-    float visibility = 1.0;
-    for (int i = 0; i < 14; ++i) {
-        float f = (float(i) + .5 + jitter * .5) / 14.0;
+    float shadow = 0.0;
+    for (int i = 0; i < steps; ++i) {
+        float f = (float(i) + .5 + jitter * .5) / float(steps);
         float t = reach * f * f;
         vec3 q = origin + direction * t;
         if (q.z < clipRange.x) break;
         vec2 sampleUV = q.xy * projection / q.z * .5 + .5;
         if (any(lessThan(sampleUV, vec2(.001))) || any(greaterThan(sampleUV, vec2(.999)))) break;
-        float gap = q.z - viewDepth(texture(sceneDepth, sampleUV).r);
+        float gap = (q.z - viewDepth(textureLod(sceneDepth, sampleUV, 0.0).r)) / thickness;
         float hit = smoothstep(.012, .035, gap) * (1.0 - smoothstep(.075, .14, gap));
-        visibility = min(visibility, 1.0 - hit * .82 * (1.0 - f * .22));
+        shadow = max(shadow, hit * .82 * (1.0 - f * .22));
     }
-    return mix(visibility, 1.0, smoothstep(22.0, 35.0, p.z));
+    return shadow;
 }
 
 void main() {
@@ -125,13 +122,31 @@ void main() {
     float z = viewDepth(depth);
     if (!mirrorView && depth <= .999999) {
         vec3 p = vec3((uv * 2.0 - 1.0) * z / projection, z);
-        if (z < 65.0)
-            scene -= texture(ambientLight, uv).rgb * (1.0 - filteredAO(uv, z));
+        vec3 ambient = z < 65.0 ? texture(ambientLight, uv).rgb : vec3(0.0);
         if (z < 35.0) {
-            vec3 fire = texture(directFireLight, uv).rgb;
-            if (dot(fire, vec3(1.0)) > .004)
-                scene -= fire * (1.0 - contactVisibility(uv, p));
+            vec4 fire = texture(directFireLight, uv);
+            bool fireContact = dot(fire.rgb, vec3(1.0)) > .004;
+            // Only fully covered, non-emissive receivers can safely recover
+            // directional light by subtraction after the MSAA resolve.
+            vec3 key = max(scene - ambient - fire.rgb, vec3(0.0));
+            bool sunContact = z < 12.0 && fire.a > .999 && dot(key, vec3(1.0)) > .035;
+            if (fireContact || sunContact) {
+                vec3 n = surfaceNormal(uv, p);
+                if (sunContact) {
+                    float shade = contactShadow(p + n * .006, toView(moonDirection), .18, 8, .53);
+                    scene -= key * shade * (1.0 - smoothstep(7.0, 12.0, z));
+                }
+                if (fireContact) {
+                    vec3 d = toView(texelFetch(fireLights, ivec2(4, 0), 0).xyz - eye) - p;
+                    float dist = length(d);
+                    if (dist > .15) {
+                        float shade = contactShadow(p + n * .018, d / dist, min(.65, dist - .15), 14, 1.0);
+                        scene -= fire.rgb * shade * (1.0 - smoothstep(22.0, 35.0, z));
+                    }
+                }
+            }
         }
+        if (z < 65.0) scene -= ambient * (1.0 - filteredAO(uv, z));
         scene = max(scene, vec3(0.0));
     }
     vec4 fog = filteredAtmosphere(uv, z);

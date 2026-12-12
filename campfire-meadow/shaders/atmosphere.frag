@@ -89,6 +89,9 @@ void main() {
 
     float day = 1.0 - skyWeights.z;
     vec3 ambient = skyFill(ray) * mix(.72, .90, day);
+    float clearDay = skyWeights.x * (1.0 - skyWeather.x);
+    ambient *= mix(vec3(1.0), vec3(.42, .67, 1.09), clearDay);
+    ambient *= mix(vec3(1.0), vec3(1.16, 1.34, 1.76), skyWeights.z);
     float mu = dot(ray, moonDirection);
     float goldenHour = skyWeights.y * (1.0 - duskSky.x);
     vec3 beam = directLight * phaseHG(.59, mu) * mix(.33, .59, goldenHour) * (1.0 - .65 * skyWeather.y);

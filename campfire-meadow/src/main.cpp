@@ -332,7 +332,7 @@ WeatherLighting sceneWeather(const State& state, const SkyTextures& sky) {
     lighting.fireTarget = 1.f - ramp(.68f, .89f, state.weather);
     constexpr float pi = 3.141592654f;
     const float headings[] = {-2.51f, 1.45f, 1.21f};
-    const Vec3 colors[] = {{3.05f, 2.85f, 2.52f}, {2.75f, 1.55f, .62f}, {.245f, .252f, .267f}};
+    const Vec3 colors[] = {{4.32f, 3.94f, 3.35f}, {2.75f, 1.55f, .62f}, {.20f, .239f, .305f}};
     // Advance the sun downwards in elevation while turning it towards the sunset.
     float dayAzimuth = headings[0], sunsetAzimuth = headings[1];
     float azimuthDelta = std::remainder(sunsetAzimuth - dayAzimuth, 2.f * pi);
@@ -375,7 +375,7 @@ void skyUniforms(const Shader& shader, const WeatherLighting& weather) {
 
 void cloudShadowUniforms(const Shader& shader, const WeatherLighting& weather) {
     shader.SetVec3("cloudShadow", 1.f / cloudMapSpan, cloudPlaneHeight,
-                   .72f * weather.weights.x * (1.f - weather.cloud));
+                   .86f * weather.weights.x * (1.f - weather.cloud));
 }
 
 std::vector<unsigned char> readBgraTga(const fs::path& file, int& w, int& height) {
@@ -1606,8 +1606,9 @@ void run(GLFWwindow* window, State& state, const fs::path& base, const std::stri
             fire.SetVec3("flameMin", FluidSim::FlameMin());
             fire.SetVec3("flameMax", FluidSim::FlameMax());
             if (cachedFire) {
-                // In cached_fire.comp gust stays in [0.46, 1.16]. Pad both
-                // grids by a smoke texel (the coarser grid) for trilinear taps.
+                // In cached_fire.comp gust stays in [0.46, 1.16]. The plume
+                // narrows inward and the curl is sampled inside the cache bounds.
+                // Pad both grids by a smoke texel for trilinear taps.
                 float top = std::min(fireCache.Max().y, fluid.boxMax.y);
                 float drift = 1.16f * (environment.wind - 1.f) * powf(std::max(top - .16f, 0.f), 1.25f);
                 Vec3 downwind{.090f, 0.f, .044f};

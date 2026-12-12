@@ -2,6 +2,7 @@
 layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
 layout(binding = 0) uniform sampler3D frameA;
 layout(binding = 1) uniform sampler3D frameB;
+layout(binding = 2) uniform sampler3D curlField;
 layout(r16f, binding = 0) writeonly uniform image3D smokeField;
 layout(rgba16f, binding = 1) writeonly uniform image3D flameField;
 
@@ -18,22 +19,37 @@ void main() {
     float gust = .81 + .20 * sin(2.4 * time - pos.y * 2.1) + .15 * sin(4.0 * time - pos.y * 3.8);
     float lift = pow(max(pos.y - .16, 0.0), 1.25);
     pos.xz -= vec2(.090, .044) * (weatherWind - 1.0) * gust * lift;
+    // Fit the base of the captured plume to the split logs. The hot updraft
+    // draws the tips inward, then the smoke is free to spread above them.
+    float column = 1.0 - smoothstep(1.25, 2.6, pos.y);
+    pos.xz *= 1.0 + (.09 + .34 * smoothstep(.25, 1.10, pos.y)) * column;
+    // Let the peripheral tongues emerge lower down the sloping wood pile.
+    float outer = smoothstep(.38, .95, length(pos.xz));
+    pos.y += .16 * outer * smoothstep(.12, .46, pos.y) * column;
+    pos.y -= .21 * max(pos.y - .16, 0.0) * (1.0 - smoothstep(1.70, 3.70, pos.y));
     vec3 uv = (pos - cacheMin) / (cacheMax - cacheMin);
     vec4 value = vec4(0.0);
     if (all(greaterThanEqual(uv, vec3(0.0))) && all(lessThanEqual(uv, vec3(1.0)))) {
+        // Resolve small folds once in the emission grid so the flame, its
+        // reflected light and the illumination of the smoke stay in sync.
+        if (emitFlames) {
+            vec3 flow = (pos - vec3(.08, 1.13, .04) * time) * vec3(1.44, .68, 1.44);
+            vec3 curl = textureLod(curlField, flow, 0.0).xyz;
+            float warp = mix(.023, .11, smoothstep(.16, 1.46, pos.y))
+                       * (1.0 - smoothstep(.92, 1.60, dot(pos.xz, pos.xz)));
+            uv += curl * warp / (cacheMax - cacheMin);
+        }
         vec2 a = textureLod(frameA, uv, 0.0).rg;
         vec2 b = textureLod(frameB, uv, 0.0).rg;
         vec2 data = mix(a * a, b * b, blend);
         if (emitFlames) {
             float flame = data.g;
-            float heat = smoothstep(.08, .82, flame) * mix(1.0, .76, smoothstep(.36, 1.65, pos.y));
-            vec3 spectrum = mix(vec3(1.0, .065, .002), vec3(1.0, .46, .045), heat);
-            spectrum = mix(spectrum, vec3(1.0, .83, .36), smoothstep(.69, .96, heat));
+            float heat = smoothstep(.18, .87, flame) * mix(1.0, .76, smoothstep(.45, 1.65, pos.y));
+            vec3 spectrum = mix(vec3(1.0, .058, .001), vec3(1.0, .45, .043), heat);
+            spectrum = mix(spectrum, vec3(1.0, .79, .29), smoothstep(.70, 1.0, heat));
             float extinction = flame * (.22 + .74 * flame);
-            // Keep the hottest cores white-yellow while leaving enough headroom
-            // for the orange envelope and the surrounding firelight to remain
-            // visible after AgX mapping.
-            value = vec4(spectrum * (flame * flame * 46.0 * intensity), extinction) * fireActivity;
+            float reaction = flame * flame * smoothstep(.09, .54, flame);
+            value = vec4(spectrum * (reaction * 74.0 * intensity), extinction) * fireActivity;
         } else {
             value.r = data.r * 2.3 * fireActivity;
         }
