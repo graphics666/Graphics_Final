@@ -11,10 +11,21 @@ WeatherHudLayout WeatherHudLayout::ForWindow(int windowWidth, int windowHeight, 
     return {windowWidth, windowHeight, float(windowWidth) - (width + 18.f) * scale, 18.f * scale, scale};
 }
 
-int WeatherHudLayout::SliderAt(double cursorX, double cursorY) const {
+int WeatherHudLayout::ControlAt(double cursorX, double cursorY) const {
     if (cursorX < x || cursorX >= x + width * scale ||
-        cursorY < y || cursorY >= y + height * scale) return -1;
-    return cursorY < y + height * .5f * scale ? 0 : 1;
+        cursorY < y || cursorY >= y + height * scale) return HudControls::None;
+    if (cursorY >= y + 159.f * scale) return HudControls::Resolution;
+    return cursorY < y + 79.5f * scale ? HudControls::Time : HudControls::Weather;
+}
+
+int WeatherHudLayout::PresetAt(double cursorX, double cursorY) const {
+    if (scale <= 0.f) return -1;
+    const double u = (cursorX - x) / scale - buttonX;
+    const double v = (cursorY - y) / scale - buttonY;
+    if (u < 0 || u >= buttonStride * renderPresets.size() || v < 0 || v >= buttonHeight) return -1;
+    int index = int(u / buttonStride);
+    double local = u - index * buttonStride;
+    return local >= 2 && local < buttonStride - 2 ? index : -1;
 }
 
 float WeatherHudLayout::ValueAt(double cursorX) const {
@@ -38,8 +49,8 @@ void WeatherHud::Init(const std::string& vertexPath, const std::string& fragment
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 }
 
-void WeatherHud::UpdateLabels(float scale) {
-    if (labelScale == scale) return;
+void WeatherHud::UpdateLabels(float scale, RenderSize scene) {
+    if (labelScale == scale && labelSize.width == scene.width && labelSize.height == scene.height) return;
     auto px = [scale](int units) { return int(std::lround(units * scale)); };
     const int width = px(int(WeatherHudLayout::width)), height = px(int(WeatherHudLayout::height));
     BITMAPINFO info{};
@@ -72,6 +83,7 @@ void WeatherHud::UpdateLabels(float scale) {
     auto oldFont = SelectObject(dc, heading);
     draw(L"时间", 18, 12, 282, DT_LEFT);
     draw(L"天气", 18, 86, 282, DT_LEFT);
+    draw(L"渲染分辨率", 18, 165, 282, DT_LEFT);
     SelectObject(dc, small);
     for (int row = 0; row < 2; ++row) {
         const wchar_t* left  = row == 0 ? L"白天" : L"晴朗";
@@ -81,6 +93,14 @@ void WeatherHud::UpdateLabels(float scale) {
         draw(left, 18, y, 282, DT_LEFT);
         draw(mid, 18, y, 282, DT_CENTER);
         draw(right, 18, y, 282, DT_RIGHT);
+    }
+    std::wstring sizeText = std::to_wstring(scene.width) + L" × " + std::to_wstring(scene.height);
+    draw(sizeText.c_str(), 120, 168, 282, DT_RIGHT);
+    for (int i = 0; i < int(renderPresets.size()); ++i) {
+        int left = WeatherHudLayout::buttonX + i * WeatherHudLayout::buttonStride;
+        RECT bounds{px(left), px(WeatherHudLayout::buttonY), px(left + WeatherHudLayout::buttonStride),
+                    px(WeatherHudLayout::buttonY + WeatherHudLayout::buttonHeight)};
+        DrawTextW(dc, renderPresets[i].label, -1, &bounds, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
     SelectObject(dc, oldFont);
     GdiFlush();
@@ -101,20 +121,25 @@ void WeatherHud::UpdateLabels(float scale) {
     glTexImage2D(GL_TEXTURE_2D, 0, r8, width, height, 0, GL_RED, GL_UNSIGNED_BYTE, mask.data());
     glPixelStorei(GL_UNPACK_ALIGNMENT, alignment);
     labelScale = scale;
+    labelSize = scene;
 }
 
-void WeatherHud::Draw(const WeatherHudLayout& layout, int framebufferWidth, int framebufferHeight,
-                      float timeOfDay, float weather, int focus) {
+void WeatherHud::Draw(const WeatherHudLayout& layout, RenderSize display, RenderSize scene, const HudControls& controls) {
     shader.Use();
-    shader.SetVec2("resolution", float(framebufferWidth), float(framebufferHeight));
+    shader.SetVec2("resolution", float(display.width), float(display.height));
     shader.SetVec2("windowSize", float(layout.windowWidth), float(layout.windowHeight));
     shader.SetVec2("panelOrigin", layout.x, layout.y);
+    shader.SetVec2("panelSize", layout.width, layout.height);
+    shader.SetVec2("buttonOrigin", float(layout.buttonX), float(layout.buttonY));
+    shader.SetVec2("buttonSize", float(layout.buttonStride), float(layout.buttonHeight));
     shader.SetFloat("panelScale", layout.scale);
-    shader.SetVec2("values", timeOfDay, weather);
-    shader.SetInt("focus", focus);
+    shader.SetVec2("values", controls.dayPhase, controls.weather);
+    shader.SetInt("focus", controls.focus);
+    shader.SetInt("preset", controls.preset);
+    shader.SetInt("hoveredPreset", controls.hoveredPreset);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, labels);
-    UpdateLabels(std::max(1.f, layout.scale));
+    UpdateLabels(std::max(1.f, layout.scale), scene);
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glDrawArrays(GL_TRIANGLES, 0, 3);

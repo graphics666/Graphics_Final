@@ -60,12 +60,13 @@ struct Camera {
 
 struct State {
     Camera cam;
+    HudControls controls;
     float contentScale = 1.f;
     bool paused = false, snap = false, drag = false;
     double prevX = 0, prevY = 0;
     float time = 2.7f;
-    float dayPhase = 0.f, weather = 0.f, fireActivity = 1.f;
-    int activeSlider = -1, focusedSlider = -1;
+    float fireActivity = 1.f;
+    int activeControl = HudControls::None;
     bool mouseDown = false;
 };
 
@@ -100,13 +101,22 @@ void fitToWorkArea(GLFWwindow* window, bool initial) {
 
 void onKey(GLFWwindow* w, int key, int, int action, int) {
     State& s = *static_cast<State*>(glfwGetWindowUserPointer(w));
-    if (s.focusedSlider >= 0 && (key == GLFW_KEY_LEFT || key == GLFW_KEY_RIGHT) &&
+    auto& controls = s.controls;
+    if (controls.focus != HudControls::None && (key == GLFW_KEY_LEFT || key == GLFW_KEY_RIGHT) &&
         (action == GLFW_PRESS || action == GLFW_REPEAT)) {
-        float& value = s.focusedSlider == 0 ? s.dayPhase : s.weather;
-        value = std::clamp(value + (key == GLFW_KEY_RIGHT ? .035f : -.035f), 0.f, 1.f);
+        int step = key == GLFW_KEY_RIGHT ? 1 : -1;
+        if (controls.focus == HudControls::Resolution) {
+            if (action == GLFW_PRESS)
+                controls.preset = std::clamp(controls.preset + step, 0, int(renderPresets.size()) - 1);
+        } else {
+            float& value = controls.focus == HudControls::Time ? controls.dayPhase : controls.weather;
+            value = std::clamp(value + step * .035f, 0.f, 1.f);
+        }
     }
     if (action != GLFW_PRESS) return;
-    if (key == GLFW_KEY_TAB) s.focusedSlider = (s.focusedSlider + 2) % 3 - 1;
+    if (key >= GLFW_KEY_1 && key <= GLFW_KEY_4) controls.preset = key - GLFW_KEY_1;
+    if (key == GLFW_KEY_TAB)
+        controls.focus = controls.focus == HudControls::Resolution ? HudControls::None : controls.focus + 1;
     if (key == GLFW_KEY_ESCAPE) glfwSetWindowShouldClose(w, GL_TRUE);
     if (key == GLFW_KEY_R) s.cam = Camera{};
     if (key == GLFW_KEY_SPACE) s.paused = !s.paused;
@@ -114,34 +124,41 @@ void onKey(GLFWwindow* w, int key, int, int action, int) {
 }
 
 void pointerInput(State& s, const WeatherHudLayout& layout, double x, double y, bool drag) {
+    auto& controls = s.controls;
+    controls.hoveredPreset = layout.PresetAt(x, y);
     if (drag && !s.mouseDown) {
-        s.activeSlider = layout.SliderAt(x, y);
-        s.focusedSlider = s.activeSlider;
+        s.activeControl = controls.focus = layout.ControlAt(x, y);
+        if (controls.hoveredPreset >= 0) controls.preset = controls.hoveredPreset;
     }
-    if (drag && s.activeSlider >= 0) {
-        float& value = s.activeSlider == 0 ? s.dayPhase : s.weather;
+    if (drag && (s.activeControl == HudControls::Time || s.activeControl == HudControls::Weather)) {
+        float& value = s.activeControl == HudControls::Time ? controls.dayPhase : controls.weather;
         value = layout.ValueAt(x);
     } else if (drag && s.drag) {
         const float sensitivity = .003f / s.contentScale;
         s.cam.yaw += float(x - s.prevX) * sensitivity;
         s.cam.pitch = std::clamp(s.cam.pitch + float(s.prevY - y) * sensitivity, -1.44f, 1.44f);
     }
-    if (!drag) s.activeSlider = -1;
+    if (!drag) s.activeControl = HudControls::None;
     s.mouseDown = drag;
-    s.prevX = x; s.prevY = y; s.drag = drag && s.activeSlider < 0;
+    s.prevX = x; s.prevY = y; s.drag = drag && s.activeControl == HudControls::None;
+}
+
+WeatherHudLayout hudLayout(GLFWwindow* window, float contentScale) {
+    int width, height;
+    glfwGetWindowSize(window, &width, &height);
+    return WeatherHudLayout::ForWindow(width, height, contentScale);
 }
 
 void input(GLFWwindow* w, State& s, float dt, const WeatherHudLayout& layout) {
     double x, y;
     glfwGetCursorPos(w, &x, &y);
     pointerInput(s, layout, x, y, glfwGetMouseButton(w, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS);
-    if (s.focusedSlider < 0)
+    if (s.controls.focus == HudControls::None)
         s.cam.yaw += dt * 1.25f * (glfwGetKey(w, GLFW_KEY_RIGHT) - glfwGetKey(w, GLFW_KEY_LEFT));
     s.cam.pitch = std::clamp(s.cam.pitch + dt * .82f * (glfwGetKey(w, GLFW_KEY_UP) - glfwGetKey(w, GLFW_KEY_DOWN)), -1.44f, 1.44f);
     float speed = glfwGetKey(w, GLFW_KEY_LEFT_SHIFT) ? 4.5f : 2.15f;
     s.cam.walk(float(glfwGetKey(w, GLFW_KEY_W) - glfwGetKey(w, GLFW_KEY_S)),
                float(glfwGetKey(w, GLFW_KEY_D) - glfwGetKey(w, GLFW_KEY_A)), dt * speed);
-    if (!s.paused) s.time += dt;
 }
 
 void bindTexture(int unit, GLenum type, GLuint id) {
@@ -350,7 +367,7 @@ struct WeatherLighting {
     float cloud, rain, wet, wind, fireTarget, dusk, duskAngle, sunsetPitch;
 };
 
-WeatherLighting sceneWeather(const State& state, const SkyTextures& sky) {
+WeatherLighting sceneWeather(const HudControls& state, const SkyTextures& sky) {
     float sunset = ramp(.0f, .5f, state.dayPhase);
     float night = ramp(sky.hasDusk ? .69f : .50f, 1.f, state.dayPhase);
     WeatherLighting lighting{};
@@ -1122,14 +1139,16 @@ void run(GLFWwindow* window, State& state, const fs::path& base, const std::stri
         throw std::runtime_error("Could not load terrain noise shader");
     if (!rainImpactUpdate.LoadCompute(shader("rain_impacts.comp")))
         throw std::runtime_error("Could not load rain impact shader");
-    const bool showHud = captureHud || (output.empty() && !bench);
+    const bool interactive = output.empty() && !bench;
+    const bool showHud = captureHud || interactive;
+    if (bench && output.empty()) state.controls.preset = int(renderPresets.size()) - 1; // Native benchmark
     if (showHud) hud.Init(shader("screen.vert"), shader("weather_hud.frag"));
 
     auto skyMaps = loadSkyTextures(base / "assets", false, 3);
     auto skyLightMaps = loadSkyTextures(base / "assets", true, 10);
     if (skyMaps.azimuth != skyLightMaps.azimuth || skyMaps.elevation != skyLightMaps.elevation)
         throw std::runtime_error("Panoramas and irradiance orientations differ");
-    WeatherLighting environment = sceneWeather(state, skyMaps);
+    WeatherLighting environment = sceneWeather(state.controls, skyMaps);
     {
         Shader cloudBake;
         if (!cloudBake.LoadCompute(shader("cloud_shadow.comp")))
@@ -1342,16 +1361,18 @@ void run(GLFWwindow* window, State& state, const fs::path& base, const std::stri
         double now = glfwGetTime();
         float dt = std::min(float(now - prev), .08f);
         prev = now;
-        int w, h;
-        glfwGetFramebufferSize(window, &w, &h);
-        if (!w || !h) { glfwWaitEventsTimeout(.1); continue; }
-        int ww, wh;
-        glfwGetWindowSize(window, &ww, &wh);
-        auto layout = WeatherHudLayout::ForWindow(ww, wh, state.contentScale);
-        if (output.empty()) input(window, state, dt, layout);
+        RenderSize display;
+        glfwGetFramebufferSize(window, &display.width, &display.height);
+        if (!display.width || !display.height) { glfwWaitEventsTimeout(.1); continue; }
+        const auto layout = hudLayout(window, state.contentScale);
+        if (interactive) input(window, state, dt, layout);
+        if (output.empty() && !state.paused) state.time += dt;
+        // Only the scene targets follow the preset. Keep capture and benchmark sizes deterministic.
+        const RenderSize scene = interactive ? renderPresets[state.controls.preset].ForDisplay(display) : display;
+        const int w = scene.width, h = scene.height;
         float oldWind = environment.wind;
         Vec3 oldDirection = environment.direction;
-        environment = sceneWeather(state, skyMaps);
+        environment = sceneWeather(state.controls, skyMaps);
         if (output.empty() && !state.paused)
             rainDrift += dt * (oldWind + environment.wind) * .5f;
         Vec3 moon = environment.direction;
@@ -1722,22 +1743,22 @@ void run(GLFWwindow* window, State& state, const fs::path& base, const std::stri
             lowTex = targets.bloomUpTex[i];
         }
 
-        // 7. AgX tone mapping and film dither.
+        // 7. Resample the HDR scene to the window before display-space dither and UI.
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
-        glViewport(0, 0, w, h);
+        glViewport(0, 0, display.width, display.height);
         bindTexture(9,  GL_TEXTURE_2D, targets.color[1]);
         bindTexture(10, GL_TEXTURE_2D, targets.bloomUpTex[0]);
         finish.Use();
-        finish.SetVec2("resolution", float(w), float(h));
+        finish.SetVec2("resolution", float(display.width), float(display.height));
         glDrawArrays(GL_TRIANGLES, 0, 3);
 
         auto drawHud = [&] {
-            hud.Draw(layout, w, h, state.dayPhase, state.weather, state.focusedSlider);
+            hud.Draw(layout, display, scene, state.controls);
         };
         if (captureHud) drawHud();
         if (!output.empty() || state.snap) {
             std::string filename = output.empty() ? "campfire-" + std::to_string(GetTickCount64()) + ".png" : output;
-            if (!capture(filename, w, h)) throw std::runtime_error("Cannot save " + filename);
+            if (!capture(filename, display.width, display.height)) throw std::runtime_error("Cannot save " + filename);
             std::cout << "Saved " << filename << " at " << state.cam.eye.x << ", " << state.cam.eye.z << std::endl;
             state.snap = false;
             if (!output.empty()) break;
@@ -1784,7 +1805,7 @@ int main(int argc, char** argv) {
         else if (arg == "--close") { state.cam.eye = {1.75f, 1.02f, -2.85f}; state.cam.yaw = -.54f; state.cam.pitch = -.11f; }
         else if (arg == "--benchmark") bench = true;
         else if (arg == "--procedural-fire") proceduralFire = true;
-        else if (arg == "--night") state.dayPhase = 1.f;
+        else if (arg == "--night") state.controls.dayPhase = 1.f;
         else if (arg == "--capture-ui") captureHud = true;
         else if ((arg == "--time" || arg == "--weather") && i + 1 < argc) {
             char* end = nullptr;
@@ -1794,7 +1815,7 @@ int main(int argc, char** argv) {
                 std::cerr << arg << " expects a number from 0 to 1\n";
                 return 2;
             }
-            (arg == "--time" ? state.dayPhase : state.weather) = value;
+            (arg == "--time" ? state.controls.dayPhase : state.controls.weather) = value;
         } else {
             std::cerr << "CampfireMeadow [--time 0..1] [--weather 0..1] [--capture output.png] [--capture-ui]"
                          " [--side | --close] [--benchmark] [--procedural-fire] [--night]\n";
@@ -1819,6 +1840,14 @@ int main(int argc, char** argv) {
     if (interactive) {
         fitToWorkArea(w, true);
         glfwGetWindowContentScale(w, &state.contentScale, nullptr);
+        // Also catch quick clicks that start and finish between two rendered frames.
+        glfwSetMouseButtonCallback(w, [](GLFWwindow* window, int button, int action, int) {
+            if (button != GLFW_MOUSE_BUTTON_LEFT) return;
+            auto& s = *static_cast<State*>(glfwGetWindowUserPointer(window));
+            double x, y;
+            glfwGetCursorPos(window, &x, &y);
+            pointerInput(s, hudLayout(window, s.contentScale), x, y, action == GLFW_PRESS);
+        });
         glfwSetWindowContentScaleCallback(w, [](GLFWwindow* window, float scale, float) {
             static_cast<State*>(glfwGetWindowUserPointer(window))->contentScale = scale;
             fitToWorkArea(window, false);
