@@ -13,6 +13,7 @@ campfire-meadow/previews/*.png
 campfire-meadow/previews/*.jpg
 campfire-meadow/previews/*.mp4
 !campfire-meadow/previews/showcase.jpg
+!campfire-meadow/previews/alpine-light-comparison.jpg
 !campfire-meadow/previews/twilight-lighting-comparison.jpg
 volumetric-clouds/build/
 volumetric-clouds/previews/*.png

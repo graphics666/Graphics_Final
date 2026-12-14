@@ -54,6 +54,24 @@ float mountainBlend(float x, float z) {
     return smooth(52.f, 101.f, front) * smooth(39.f, 55.f, z);
 }
 
+// Estimate the skylight hidden by surrounding ridges once per terrain vertex.
+// Compare the horizon with the local tangent so a planar incline stays open.
+float ridgeOcclusion(float x, float z, Vec3 n) {
+    constexpr float d = .70710678f;
+    constexpr float directions[][2] = {{1,0},{d,d},{0,1},{-d,d},{-1,0},{-d,-d},{0,-1},{d,-d}};
+    float y = measuredMountainHeight(x, z);
+    float blocked = 0.f;
+    for (const auto& dir : directions) {
+        float horizon = 0.f;
+        for (float r : {1.f, 2.5f, 6.f, 14.f, 32.f})
+            horizon = std::max(horizon, (measuredMountainHeight(x + dir[0] * r, z + dir[1] * r) - y) / r);
+        float tangent = -(dir[0] * n.x + dir[1] * n.z) / std::max(n.y, .1f);
+        blocked += std::max(0.f, horizon / sqrtf(1.f + horizon * horizon)
+                                  - std::max(0.f, tangent) / sqrtf(1.f + tangent * tangent));
+    }
+    return blocked / 8.f;
+}
+
 float basinDistance(const RainBasin& basin, float x, float z) {
     float dx = x - basin.x, dz = z - basin.z;
     float c = cosf(basin.angle), s = sinf(basin.angle);
@@ -133,7 +151,8 @@ enum Material {
     SageStem = 25,
     SageLeaf = 26,
     ForbStem = 27,
-    FallenLeaf = 28
+    FallenLeaf = 28,
+    Gravel = 29
 };
 
 struct RockVertex {
@@ -256,9 +275,14 @@ struct Builder {
 
         auto row = [&](std::vector<Vertex>& vertices, float z, const std::vector<float>& columns) {
             vertices.clear();
-            for (float x : columns)
-                vertices.push_back(vert({x, groundHeight(x, z), z}, surfaceNormal(x, z), Earth,
-                                        mountainBlend(x, z), x, z));
+            for (float x : columns) {
+                Vec3 n = surfaceNormal(x, z);
+                float survey = mountainBlend(x, z);
+                // Earth uses world-space material mapping. Use the two spare UV
+                // components for ridge and canopy occlusion, respectively.
+                float ridge = survey > 0.f ? survey * ridgeOcclusion(x, z, n) : 0.f;
+                vertices.push_back(vert({x, groundHeight(x, z), z}, n, Earth, survey, ridge, 0.f));
+            }
         };
         std::vector<Vertex> near, far;
         near.reserve(mountainColumns.size());
@@ -288,6 +312,33 @@ struct Builder {
                 near.swap(far);
                 previousIsFine = fine;
             }
+        }
+    }
+
+    void canopyOcclusion(size_t terrainEnd) {
+        // Accumulate overlapping crowns on a half-metre grid for sky visibility
+        // and needle litter. Direct sunlight still uses the moving shadow map.
+        constexpr int half = 256, size = 2 * half + 1;
+        std::vector<float> cover(size * size);
+        for (const auto& tree : trees) {
+            if (tree.height < 2.f) continue;
+            float cx = half + tree.root.x * 2.f, cz = half + tree.root.z * 2.f;
+            float r = tree.height * .91f;
+            for (int z = std::max(0, int(cz - r)); z <= std::min(size - 1, int(cz + r)); ++z) {
+                for (int x = std::max(0, int(cx - r)); x <= std::min(size - 1, int(cx + r)); ++x) {
+                    float dx = x - cx, dz = z - cz;
+                    float t = std::max(0.f, 1.f - (dx * dx + dz * dz) / (r * r));
+                    float& shade = cover[z * size + x];
+                    shade += (1.f - shade) * .80f * t * t;
+                }
+            }
+        }
+        for (size_t i = 0; i < terrainEnd; ++i) {
+            auto& point = v[i];
+            int x = int(half + point.position.x * 2.f + .5f);
+            int z = int(half + point.position.z * 2.f + .5f);
+            if (x >= 0 && x < size && z >= 0 && z < size)
+                point.v = cover[z * size + x];
         }
     }
 
@@ -536,9 +587,22 @@ struct Builder {
             float dirA = random(0.f, 2.f * pi);
             float len = random(.28f, .78f);
             float x2 = x + cosf(dirA) * len, z2 = z + sinf(dirA) * len;
-            float y1 = groundHeight(x, z) + .018f;
-            float y2 = groundHeight(x2, z2) + .018f;
-            log({x, y1, z}, {x2, y2, z2}, random(.014f, .030f), random(.008f, .020f), Trunk, 7, 2, .01f);
+            float tip = random(.004f, .009f), base = random(.011f, .020f);
+            Vec3 a0{x, groundHeight(x, z) + base * .72f, z};
+            Vec3 a1{x2, groundHeight(x2, z2) + tip * .72f, z2};
+            Vec3 across{-sinf(dirA), 0.f, cosf(dirA)};
+            Vec3 knot = a0 + (a1 - a0) * .56f + across * (len * .11f * sinf(6.f * a));
+            knot.y = groundHeight(knot.x, knot.z) + base;
+            log(a0, knot, base, base * .79f, Trunk, 7, 2, .006f);
+            // Secondary shoots should not change the placement of later objects.
+            auto saved = rng;
+            log(knot, a1, base * .81f, tip, Trunk, 7, 2, -.004f);
+            if (i % 3 != 0) {
+                Vec3 end = knot + (a1 - knot) * .57f + across * (len * (i % 2 ? .14f : -.16f));
+                end.y = groundHeight(end.x, end.z) + tip + .012f;
+                log(knot, end, tip, tip * .38f, Trunk, 5, 2, .004f);
+            }
+            rng = saved;
         }
 
         // Hero foreground boulder cluster (bottom right, grounded with satellite pebbles)
@@ -597,6 +661,27 @@ struct Builder {
             if (i % 28 == 0) s *= 2.3f;
             rock({x, groundHeight(x, z) + s * .14f, z}, {s * 1.38f, s * .58f, s * 1.05f}, Stone, 7, 11);
         }
+    }
+
+    void clearingDebris() {
+        // Keep small stones in pockets of exposed soil without reseeding the meadow.
+        auto saved = rng;
+        rng.seed(7331);
+        for (int i = 0; i < 145; ++i) {
+            float a = random(0.f, 2.f * pi);
+            float r = 1.18f + 4.35f * powf(random(), 1.6f);
+            float x = cosf(a) * r, z = sinf(a) * r;
+            if (random() < meadowCover(x, z)) continue;
+            float scale = random(.012f, .052f);
+            int count = int(random(2.f, 9.f));
+            for (int j = 0; j < count; ++j) {
+                float px = x + random(-.23f, .23f), pz = z + random(-.21f, .21f);
+                float s = scale * (j == 0 ? 1.f : random(.23f, .64f));
+                rock({px, groundHeight(px, pz) - .07f * s, pz},
+                     {s * random(.8f, 1.6f), s * random(.43f, .86f), s}, Gravel, 4, 6);
+            }
+        }
+        rng = saved;
     }
 
     void seedStem(Vec3 root, float height, float angle, float tone) {
@@ -1000,15 +1085,15 @@ struct Builder {
         bool spruce = form == Crown::Spruce;
         bool open = form == Crown::Pine;
         const float hue = random(.14f, .88f);
-        const float wid = h * (spruce ? random(.159f, .231f) : open ? random(.128f, .203f) : random(.18f, .25f));
-        const float start = spruce ? random(.102f, .22f) : open ? random(.27f, .47f) : random(.06f, .17f);
+        const float wid = h * (spruce ? random(.159f, .231f) : open ? random(.158f, .227f) : random(.18f, .25f));
+        const float start = spruce ? random(.102f, .22f) : open ? random(.22f, .37f) : random(.06f, .17f);
         const float bendScale = open ? .062f : .034f;
         Vec3 lean{random(-bendScale, bendScale) * h, 0.f, random(-bendScale, bendScale) * h};
         Vec3 top = base + Vec3{0.f, h * .99f, 0.f} + lean;
         float thinSide = random(0.f, 2.f * pi);
         float narrow = random(.07f, open ? .37f : .24f);
         bool close = hypotf(x, z) < 34.f;
-        log(base, top, h * .018f, h * .0025f, Trunk, close ? 12 : 7, close ? 6 : 1, close ? h * .012f : 0.f);
+        log(base, top, h * .014f, h * .0017f, Trunk, close ? 12 : 7, close ? 6 : 1, close ? h * .012f : 0.f);
 
         int whorls = open ? (h > 5.f ? 16 : 11) : (h > 6.5f ? 22 : (h > 4.2f ? 17 : 13));
         for (int j = 0; j < whorls; ++j) {
@@ -1028,9 +1113,9 @@ struct Builder {
                 Vec3 dir{cosf(a), 0.f, sinf(a)};
                 Vec3 side{-dir.z, 0.f, dir.x};
                 float len = radius * (1.f - narrow * exposure) * random(.66f, 1.34f);
-                float spread = len * random(open ? .37f : .48f, open ? .58f : .72f);
+                float spread = len * random(open ? .47f : .48f, open ? .67f : .72f);
                 float droopMid = h * (spruce ? .052f : .027f) * (1.f - f * .70f);
-                float droopTip = h * (spruce ? random(.079f, .137f) : random(-.030f, .078f)) * (1.f - f * .64f);
+                float droopTip = h * (spruce ? random(.079f, .137f) : random(-.016f, .093f)) * (1.f - f * .64f);
 
                 Vec3 root = whorlCenter + Vec3{0.f, h * random(.022f, .052f), 0.f};
                 Vec3 mid  = root + dir * (len * .46f) - Vec3{0.f, droopMid, 0.f};
@@ -1183,6 +1268,30 @@ struct Builder {
         }
         pine(-6.9f, 13.2f, 1.6f, Crown::Sapling);
         pine( 7.7f, 12.6f, 2.5f, Crown::Sapling);
+        // Extend the edge of the grove around the clearing. Keep the pass
+        // visible between the two stands and vary the ages along each edge.
+        pine(-6.9f, -6.8f, 10.6f, Crown::Spruce);
+        pine(-5.3f, -8.7f, 12.3f, Crown::Spruce);
+        pine(-8.5f,  8.6f,  3.6f, Crown::Spruce);
+        pine( 9.0f,  9.1f,  4.6f, Crown::Spruce);
+        pine(10.2f,  8.1f,  2.2f, Crown::Sapling);
+        std::mt19937 saplings(7996);
+        const size_t adults = trees.size();
+        for (size_t i = 0; i < adults; ++i) {
+            // pine() can grow the vector while we add this group.
+            const auto parent = trees[i];
+            if (parent.height < 5.f || parent.root.z < 7.f || parent.root.z > 65.f ||
+                fabsf(parent.root.x) > 48.f || unit(saplings) > .52f) continue;
+            float bearing = unit(saplings) * 2.f * pi;
+            for (int j = 0; j < 3; ++j) {
+                float angle = bearing + j * 1.43f;
+                float reach = 1.6f + 2.7f * unit(saplings);
+                float x = parent.root.x + cosf(angle) * reach;
+                float z = parent.root.z + sinf(angle) * reach;
+                if (hypotf(x, z) < 12.f) continue;
+                pine(x, z, parent.height * (.19f + .38f * unit(saplings)), Crown::Sapling);
+            }
+        }
         if (surface.size) {
             constexpr float spacing = 1.84f;
             for (float z0 = 79.f; z0 < 217.f; z0 += spacing) {
@@ -1450,13 +1559,16 @@ std::vector<Vertex> makeLandscape(size_t& meadowStart, size_t& meadowEnd, const 
     Builder b;
     b.v.reserve(4600000);
     b.terrain();
+    const size_t terrainEnd = b.v.size();
     b.hearth(loadScannedRocks(scannedRocks));
+    b.clearingDebris();
     b.fallenLeaves();
     meadowStart = b.v.size();
     b.meadow();
     b.wildflowers();
     meadowEnd = b.v.size();
     b.forest(loadFirs(saplings), loadFirs(matureFirs), surface);
+    b.canopyOcclusion(terrainEnd);
     b.understory();
     trees = std::move(b.trees);
     return std::move(b.v);
