@@ -5,6 +5,8 @@
 #include "weather_hud.h"
 #include "png_writer.h"
 #include <GLFW/glfw3.h>
+#define GLFW_EXPOSE_NATIVE_WIN32
+#include <GLFW/glfw3native.h>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -31,6 +33,7 @@ constexpr float nearZ = .055f, farZ = 285.f, focal = 1.93f;
 // Half-resolution aerial perspective keeps mountain silhouettes and smoke
 // edges stable while still avoiding a full-resolution volumetric pass.
 constexpr int atmosphereReduction = 2;
+constexpr int defaultWindowWidth = 1600, defaultWindowHeight = 900;
 
 struct Camera {
     Vec3 eye{.0f, 1.46f, -6.1f};
@@ -57,6 +60,7 @@ struct Camera {
 
 struct State {
     Camera cam;
+    float contentScale = 1.f;
     bool paused = false, snap = false, drag = false;
     double prevX = 0, prevY = 0;
     float time = 2.7f;
@@ -64,6 +68,35 @@ struct State {
     int activeSlider = -1, focusedSlider = -1;
     bool mouseDown = false;
 };
+
+// GLFW scales the client area for the current monitor. Fit the resulting
+// window, including its title bar, within that monitor's desktop work area.
+void fitToWorkArea(GLFWwindow* window, bool initial) {
+    if (glfwGetWindowAttrib(window, GLFW_MAXIMIZED) || glfwGetWindowAttrib(window, GLFW_ICONIFIED)) return;
+    HMONITOR monitor = MonitorFromWindow(glfwGetWin32Window(window), MONITOR_DEFAULTTONEAREST);
+    MONITORINFO info{sizeof(MONITORINFO)};
+    if (!GetMonitorInfoW(monitor, &info)) return;
+    const RECT& area = info.rcWork;
+    int left, top, right, bottom, width, height;
+    glfwGetWindowFrameSize(window, &left, &top, &right, &bottom);
+    glfwGetWindowSize(window, &width, &height);
+    int availableW = area.right - area.left - left - right;
+    int availableH = area.bottom - area.top - top - bottom;
+    if (std::min({width, height, availableW, availableH}) <= 0) return;
+    // Keep the user's position when moving between displays unless it no longer fits.
+    if (!initial && width <= availableW && height <= availableH) return;
+    // Windows can clip one axis before the first show. Restore the design
+    // aspect ratio on launch, but preserve manual resizes on DPI changes.
+    const int baseW = initial ? defaultWindowWidth : width;
+    const int baseH = initial ? defaultWindowHeight : height;
+    const double fit = std::min({double(width) / baseW, double(height) / baseH,
+                                 .94 * availableW / baseW, .94 * availableH / baseH});
+    width = std::max(1, int(std::lround(baseW * fit)));
+    height = std::max(1, int(std::lround(baseH * fit)));
+    glfwSetWindowSize(window, width, height);
+    glfwSetWindowPos(window, area.left + left + (availableW - width) / 2,
+                     area.top + top + (availableH - height) / 2);
+}
 
 void onKey(GLFWwindow* w, int key, int, int action, int) {
     State& s = *static_cast<State*>(glfwGetWindowUserPointer(w));
@@ -89,21 +122,19 @@ void pointerInput(State& s, const WeatherHudLayout& layout, double x, double y, 
         float& value = s.activeSlider == 0 ? s.dayPhase : s.weather;
         value = layout.ValueAt(x);
     } else if (drag && s.drag) {
-        s.cam.yaw += float(x - s.prevX) * .003f;
-        s.cam.pitch = std::clamp(s.cam.pitch + float(s.prevY - y) * .003f, -1.44f, 1.44f);
+        const float sensitivity = .003f / s.contentScale;
+        s.cam.yaw += float(x - s.prevX) * sensitivity;
+        s.cam.pitch = std::clamp(s.cam.pitch + float(s.prevY - y) * sensitivity, -1.44f, 1.44f);
     }
     if (!drag) s.activeSlider = -1;
     s.mouseDown = drag;
     s.prevX = x; s.prevY = y; s.drag = drag && s.activeSlider < 0;
 }
 
-void input(GLFWwindow* w, State& s, float dt) {
+void input(GLFWwindow* w, State& s, float dt, const WeatherHudLayout& layout) {
     double x, y;
     glfwGetCursorPos(w, &x, &y);
-    int width, height;
-    glfwGetWindowSize(w, &width, &height);
-    pointerInput(s, WeatherHudLayout::ForWindow(width, height), x, y,
-                 glfwGetMouseButton(w, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS);
+    pointerInput(s, layout, x, y, glfwGetMouseButton(w, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS);
     if (s.focusedSlider < 0)
         s.cam.yaw += dt * 1.25f * (glfwGetKey(w, GLFW_KEY_RIGHT) - glfwGetKey(w, GLFW_KEY_LEFT));
     s.cam.pitch = std::clamp(s.cam.pitch + dt * .82f * (glfwGetKey(w, GLFW_KEY_UP) - glfwGetKey(w, GLFW_KEY_DOWN)), -1.44f, 1.44f);
@@ -1314,7 +1345,10 @@ void run(GLFWwindow* window, State& state, const fs::path& base, const std::stri
         int w, h;
         glfwGetFramebufferSize(window, &w, &h);
         if (!w || !h) { glfwWaitEventsTimeout(.1); continue; }
-        if (output.empty()) input(window, state, dt);
+        int ww, wh;
+        glfwGetWindowSize(window, &ww, &wh);
+        auto layout = WeatherHudLayout::ForWindow(ww, wh, state.contentScale);
+        if (output.empty()) input(window, state, dt, layout);
         float oldWind = environment.wind;
         Vec3 oldDirection = environment.direction;
         environment = sceneWeather(state, skyMaps);
@@ -1698,9 +1732,7 @@ void run(GLFWwindow* window, State& state, const fs::path& base, const std::stri
         glDrawArrays(GL_TRIANGLES, 0, 3);
 
         auto drawHud = [&] {
-            int ww, wh;
-            glfwGetWindowSize(window, &ww, &wh);
-            hud.Draw(ww, wh, w, h, state.dayPhase, state.weather, state.focusedSlider);
+            hud.Draw(layout, w, h, state.dayPhase, state.weather, state.focusedSlider);
         };
         if (captureHud) drawHud();
         if (!output.empty() || state.snap) {
@@ -1774,13 +1806,25 @@ int main(int argc, char** argv) {
     glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 4);
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
     glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
-    if (!output.empty() || bench) glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
-    GLFWwindow* w = glfwCreateWindow(output.empty() ? 1600 : 2560, output.empty() ? 900 : 1440, "Campfire Meadow", nullptr, nullptr);
+    const bool interactive = output.empty() && !bench;
+    glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
+    glfwWindowHint(GLFW_SCALE_TO_MONITOR, interactive ? GLFW_TRUE : GLFW_FALSE);
+    GLFWwindow* w = glfwCreateWindow(output.empty() ? defaultWindowWidth : 2560,
+                                     output.empty() ? defaultWindowHeight : 1440, "Campfire Meadow", nullptr, nullptr);
     if (!w) { glfwTerminate(); return 1; }
     glfwMakeContextCurrent(w);
     glfwSwapInterval(bench ? 0 : 1);
     glfwSetWindowUserPointer(w, &state);
     glfwSetKeyCallback(w, onKey);
+    if (interactive) {
+        fitToWorkArea(w, true);
+        glfwGetWindowContentScale(w, &state.contentScale, nullptr);
+        glfwSetWindowContentScaleCallback(w, [](GLFWwindow* window, float scale, float) {
+            static_cast<State*>(glfwGetWindowUserPointer(window))->contentScale = scale;
+            fitToWorkArea(window, false);
+        });
+        glfwShowWindow(w);
+    }
     wchar_t exe[32768];
     GetModuleFileNameW(nullptr, exe, 32768);
     int status = 0;

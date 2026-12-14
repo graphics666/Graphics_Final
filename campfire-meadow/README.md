@@ -1,6 +1,8 @@
 # 篝火山谷
 
-双击 `build/bin/CampfireMeadow.exe` 进入白天晴朗的山谷。右上角的时间和天气滑杆可以独立拖动。时间在白天、夕阳和夜晚之间过渡，天气在晴朗、阴天和雨天之间过渡。
+双击 `build/bin/CampfireMeadow.exe` 进入白天晴朗的山谷。窗口以 1600 × 900 为基准，随 Windows 显示缩放调整大小，启动时自动适应可用桌面并居中。
+
+右上角的面板跟随所在显示器的缩放比例。拖动两个滑杆可以分别调整时间和天气。时间在白天、夕阳和夜晚之间过渡，天气在晴朗、阴天和雨天之间过渡。
 
 阴天接近降雨时阵风增强，草叶、树干和树冠随风弯摆。降雨会打湿地面与岩石，水洼逐渐出现，炭火逐渐熄灭。天气转干后浅水退去，火堆自动复燃。
 
@@ -34,7 +36,7 @@ build\bin\CampfireMeadow.exe --close --capture-ui --capture previews\controls.pn
 build\bin\CampfireMeadow.exe --benchmark
 ```
 
-`--time` 和 `--weather` 的取值为 0 到 1，三种典型状态分别对应 0、0.5 和 1。`--night` 等价于 `--time 1`。`--procedural-fire` 可调出旧版实时流体作为对照。截图为 2560 × 1440，默认窗口及短时基准为 1600 × 900。
+`--time` 和 `--weather` 的取值为 0 到 1，三种典型状态分别对应 0、0.5 和 1。`--night` 等价于 `--time 1`。`--procedural-fire` 可调出旧版实时流体作为对照。F12 按当前窗口的渲染尺寸截图。`--capture` 固定为 2560 × 1440，`--benchmark` 固定为 1600 × 900，均不受桌面缩放影响。
 
 构建成功后可用 PowerShell 运行 `./packaging/package.ps1`，在 `packaging/dist` 生成便携 ZIP。脚本会检查 x64 程序的 DLL 导入，ZIP 中包含 EXE、着色器、素材与运行说明。
 
