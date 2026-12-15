@@ -118,7 +118,7 @@ float ridgedFbm(float x, float z) {
 
 Vec3 surfaceNormal(float x, float z) {
     float r = hypotf(x, z);
-    float e = r < 20.f ? .14f : (r < 70.f ? .28f : .55f);
+    float e = r < 20.f ? .14f : (r < 70.f ? .28f : .39f);
     return Normalize({
         groundHeight(x - e, z) - groundHeight(x + e, z),
         2.f * e,
@@ -152,7 +152,15 @@ enum Material {
     SageLeaf = 26,
     ForbStem = 27,
     FallenLeaf = 28,
-    Gravel = 29
+    Gravel = 29,
+    RootBark = 30,
+    Broadleaf = 31,
+    DriftingLeaf = 32,
+    AutumnLitter = 33,
+    FloweringLeaf = 34,
+    Blossom = blossomMaterial,
+    DriftingPetal = 36,
+    FallenPetal = 37
 };
 
 struct RockVertex {
@@ -232,6 +240,7 @@ std::vector<FirModel> loadFirs(const std::filesystem::path& path) {
 struct Builder {
     std::vector<Vertex> v;
     std::vector<TreeWindRange> trees;
+    std::vector<float> clearingAxis, clearingHeights;
     std::mt19937 rng{9461};
 
     float random(float a = 0.f, float b = 1.f) {
@@ -261,7 +270,13 @@ struct Builder {
         auto positive = axis;
         for (size_t i = 1; i < positive.size(); ++i) axis.push_back(-positive[i]);
         std::sort(axis.begin(), axis.end());
-        constexpr float detailSpacing = .77f;
+        // Keep the actual terrain grid under the walkable forest. The analytic
+        // ground function can differ from the rendered triangles by centimetres.
+        for (float x : axis) if (fabsf(x) < 40.f) clearingAxis.push_back(x);
+        for (float z : clearingAxis)
+            for (float x : clearingAxis)
+                clearingHeights.push_back(groundHeight(x, z));
+        constexpr float detailSpacing = .62f;
         std::vector<float> mountainColumns{axis.front()};
         std::vector<size_t> coarseColumns{0};
         for (size_t i = 1; i < axis.size(); ++i) {
@@ -315,11 +330,27 @@ struct Builder {
         }
     }
 
+    float clearingHeight(float x, float z) const {
+        const auto& axis = clearingAxis;
+        if (x <= axis.front() || z <= axis.front() || x >= axis.back() || z >= axis.back())
+            return groundHeight(x, z);
+        auto cellIndex = [&](float p) {
+            return size_t(std::upper_bound(axis.begin(), axis.end(), p) - axis.begin() - 1);
+        };
+        size_t i = cellIndex(x), j = cellIndex(z), row = axis.size();
+        float u = (x - axis[i]) / (axis[i+1] - axis[i]);
+        float w = (z - axis[j]) / (axis[j+1] - axis[j]);
+        const float* h = clearingHeights.data() + j * row + i;
+        if (u + w <= 1.f) return h[0]*(1.f-u-w) + h[1]*u + h[row]*w;
+        return h[row+1]*(u+w-1.f) + h[1]*(1.f-w) + h[row]*(1.f-u);
+    }
+
     void canopyOcclusion(size_t terrainEnd) {
         // Accumulate overlapping crowns on a half-metre grid for sky visibility
         // and needle litter. Direct sunlight still uses the moving shadow map.
         constexpr int half = 256, size = 2 * half + 1;
         std::vector<float> cover(size * size);
+        std::vector<float> rootShade(size * size);
         for (const auto& tree : trees) {
             if (tree.height < 2.f) continue;
             float cx = half + tree.root.x * 2.f, cz = half + tree.root.z * 2.f;
@@ -330,6 +361,11 @@ struct Builder {
                     float t = std::max(0.f, 1.f - (dx * dx + dz * dz) / (r * r));
                     float& shade = cover[z * size + x];
                     shade += (1.f - shade) * .80f * t * t;
+                    if (tree.height > 2.8f && tree.height < 16.f) {
+                        float contact = 1.f - smooth(0.f, .065f * r * r, dx*dx + dz*dz);
+                        float& patch = rootShade[z * size + x];
+                        patch = std::max(patch, contact);
+                    }
                 }
             }
         }
@@ -337,8 +373,11 @@ struct Builder {
             auto& point = v[i];
             int x = int(half + point.position.x * 2.f + .5f);
             int z = int(half + point.position.z * 2.f + .5f);
-            if (x >= 0 && x < size && z >= 0 && z < size)
+            if (x >= 0 && x < size && z >= 0 && z < size) {
                 point.v = cover[z * size + x];
+                if (fabsf(point.position.x) < 36.f && fabsf(point.position.z) < 36.f)
+                    point.u = .24f * rootShade[z * size + x];
+            }
         }
     }
 
@@ -882,19 +921,9 @@ struct Builder {
         constexpr std::array<float, 5> lanes{-1.f, -.52f, 0.f, .52f, 1.f};
         std::mt19937 scatter(28371);
         auto draw = [&] { return std::generate_canonical<float, 24>(scatter); };
-        // Use the terrain mesh's actual near-field triangles for contact.
-        auto bedHeight = [](float x, float z) {
-            constexpr float spacing = .16f;
-            float x0 = floorf(x / spacing) * spacing, z0 = floorf(z / spacing) * spacing;
-            float u = (x - x0) / spacing, v = (z - z0) / spacing;
-            float right = groundHeight(x0 + spacing, z0), far = groundHeight(x0, z0 + spacing);
-            if (u + v <= 1.f)
-                return (1.f - u - v) * groundHeight(x0, z0) + u * right + v * far;
-            return (u + v - 1.f) * groundHeight(x0 + spacing, z0 + spacing)
-                 + (1.f - v) * right + (1.f - u) * far;
-        };
-        for (int i = 0; i < 885; ++i) {
-            float ring = 7.7f * sqrtf(draw()), azimuth = 2.f * pi * draw();
+        for (int i = 0; i < 2400; ++i) {
+            bool seasonal = i >= 885;
+            float ring = (seasonal ? 9.f : 7.7f) * sqrtf(draw()), azimuth = 2.f * pi * draw();
             float x = ring * cosf(azimuth), z = ring * sinf(azimuth);
             float pockets = noise(.92f * x + 7.1f, .92f * z - 3.2f);
             float density = (.43f + .73f * smooth(.27f, .71f, pockets)) * (1.f - .56f * smooth(5.f, 7.7f, ring));
@@ -907,6 +936,12 @@ struct Builder {
             float twist = .7f * (draw() - .5f);
             float sideCurl = draw() - .5f;
             float hue = draw();
+            if (seasonal) {
+                // Larger leaves collect in sheltered pockets, clear of the firepit.
+                if (ring < 1.86f || pockets < .34f) continue;
+                length *= 1.56f;
+                hue = .48f * hue + .52f * draw();
+            }
             auto blade = [&](float t, float u) {
                 float profile = powf(std::max(.008f, sinf(pi * powf(t, .77f))), .78f);
                 float margin = u * u * (.89f + .11f * sinf(t * 48.f + 1.8f * u + angle));
@@ -914,10 +949,10 @@ struct Builder {
                            + across * (width * (u * profile + twist * .28f * t * t));
                 float tip = smooth(.42f, 1.f, t);
                 float lift = curl * tip * tip + margin * profile * (.115f + sideCurl * u * .19f);
-                point.y = bedHeight(point.x, point.z) + .0028f + length * lift;
+                point.y = clearingHeight(point.x, point.z) + .0028f + length * lift;
                 return point;
             };
-            plantRibbon(stations, lanes, FallenLeaf, hue, blade, [](float t, Vec3) { return t; });
+            plantRibbon(stations, lanes, seasonal ? AutumnLitter : FallenLeaf, hue, blade, [](float t, Vec3) { return t; });
         }
     }
 
@@ -1076,6 +1111,262 @@ struct Builder {
         }
     }
 
+    // Buttress ridges continue from the collar into crooked, partly buried
+    // roots. Use a position seed so adding detail never changes forest scatter.
+    void treeFoot(Vec3 foot, float radius, Vec3 lean) {
+        const float seed = 6.28f * cell(int(foot.x * 83), int(foot.z * 83));
+        const int count = 5 + int(seed * .46f);
+        auto variation = [&](int i) { return cell(int(seed * 437), i); };
+        auto angle = [&](int i) {
+            return seed + (2.f * pi / count) * (i + .52f * (variation(i) - .5f));
+        };
+        foot.y = clearingHeight(foot.x, foot.z);
+        auto collar = [&](float a, float t) {
+            float ridge = 0.f;
+            for (int i = 0; i < count; ++i)
+                ridge += expf(18.f * (cosf(a - angle(i)) - 1.f)) * (.6f + .4f * variation(30+i));
+            float flare = (1.f - t) * (1.f - t);
+            float neck = .88f - .79f * smooth(.42f,.98f,t);
+            float r = radius * (neck + (.59f + 1.07f * ridge) * flare + .052f * sinf(a * 9 + t));
+            float y = radius * (4.2f * t - .48f);
+            Vec3 p = foot + Vec3{r * cosf(a), y, r * sinf(a)} + lean * y;
+            if (t < .44f) p.y += (clearingHeight(p.x,p.z)-foot.y) * (1.f - smooth(0.f,.44f,t));
+            return p;
+        };
+        constexpr int sides = 42;
+        std::array<Vertex, sides+1> previous{}, ring{};
+        for (int j = 0; j <= 7; ++j) {
+            float t = j / 7.f;
+            for (int i = 0; i <= sides; ++i) {
+                float u = float(i) / sides, a = 2 * pi * u;
+                Vec3 da = collar(a + .01f, t) - collar(a - .01f, t);
+                Vec3 dt = collar(a, t + .01f) - collar(a, t - .01f);
+                ring[i] = vert(collar(a, t), Normalize(Cross(dt, da)), RootBark,
+                               smooth(.04f, .53f, t), seed + 2.f * u, radius * 5.f * t);
+                if (j && i) {
+                    tri(previous[i-1], ring[i-1], previous[i]);
+                    tri(previous[i], ring[i-1], ring[i]);
+                }
+            }
+            previous = ring;
+        }
+        auto spur = [&](Vec3 start, float a, float length, float width, float curve, int id) {
+            Vec3 dir{cosf(a), 0, sinf(a)}, across{-dir.z, 0, dir.x};
+            std::array<Vertex, 9> last{}, row{};
+            Vec3 fork;
+            for (int j = 0; j <= 9; ++j) {
+                float t = j / 9.f;
+                float drift = curve * t * t + .075f * sinf(pi*t) * sinf(7.f*t + id);
+                Vec3 center = start + (dir*t + across*drift) * length;
+                if (j == 3) fork = center;
+                float r = width * (.19f + .81f * (1.f-t)*(1.f-t)) * (.85f + .28f * variation(id*17+j));
+                float crest = 1.13f + .85f * (1.f-smooth(0.f,.32f,t)) - 1.7f * smooth(.64f,1.f,t);
+                for (int k = 0; k <= 8; ++k) {
+                    float u = k / 8.f, b = (u-.5f) * 3.65f;
+                    Vec3 p = center + across * (r * sinf(b));
+                    p.y = clearingHeight(p.x,p.z) + r * (cosf(b) * crest - .38f) - radius * (.018f + .13f*t*t);
+                    Vec3 n = Normalize(across*sinf(b) + Vec3{0,cosf(b),0} + dir*(.38f*(1.f-t)));
+                    row[k] = vert(p, n, RootBark, std::max(0.f, cosf(b)) * (1.f-t*.56f),
+                                  seed + u*width*4.f, length * t);
+                    if (j && k) {
+                        tri(last[k-1], last[k], row[k-1]);
+                        tri(last[k], row[k], row[k-1]);
+                    }
+                }
+                last = row;
+            }
+            return fork;
+        };
+        for (int i = 0; i < count; ++i) {
+            float a = angle(i);
+            Vec3 dir{cosf(a),0,sinf(a)};
+            float length = radius * (3.6f + 4.5f * variation(i+12));
+            float width = radius * (.45f + .30f * variation(i+30));
+            float curve = (variation(i+60)-.5f)*.57f;
+            Vec3 start = foot + dir * (.74f * radius);
+            Vec3 fork = spur(start, a, length, width, curve, i);
+            if (variation(i+40) > .55f)
+                spur(fork, a + (curve > 0 ? -.65f : .65f), length*.50f, width*.42f, -curve, i+10);
+        }
+    }
+
+    // Carry one cross-section along a tapered limb. Adjacent segments share
+    // vertices and continuous bark coordinates even at a sharp bend.
+    template<int Sides, size_t N>
+    void limb(const std::array<Vec3,N>& path, float radius, float tip, float hue) {
+        std::array<Vertex, Sides+1> ring{}, previous{};
+        Vec3 axis = Normalize(path[1]-path[0]);
+        Vec3 side = Normalize(Cross(axis, fabsf(axis.y) > .9f ? Vec3{1,0,0} : Vec3{0,1,0}));
+        float length = 0.f;
+        for (size_t j = 0; j < N; ++j) {
+            axis = Normalize(path[std::min(j+1,N-1)] - path[j ? j-1 : 0]);
+            Vec3 up = Normalize(Cross(axis,side));
+            side = Cross(up,axis);
+            float r = radius + (tip-radius) * float(j)/(N-1);
+            if (j) length += Length(path[j]-path[j-1]);
+            for (int k = 0; k <= Sides; ++k) {
+                float u = float(k)/Sides;
+                Vec3 n = side*cosf(2*pi*u) + up*sinf(2*pi*u);
+                ring[k] = vert(path[j]+n*r, n, Trunk, hue, u, length);
+                if (j && k) {
+                    tri(previous[k-1],previous[k],ring[k-1]);
+                    tri(previous[k],ring[k],ring[k-1]);
+                }
+            }
+            previous = ring;
+        }
+    }
+
+    // One folded blade with a raised midrib. Drifting copies are expanded in
+    // land.vert around a common anchor so their motion stays rigid.
+    void blade(Vec3 stem, Vec3 length, Vec3 width, float seed, Material kind) {
+        Vec3 n = Normalize(Cross(width, length));
+        auto point = [&](float u, float t) {
+            Vec3 p = stem + length*t + width*(u-.5f) - n*(.12f*Length(width)*fabsf(u-.5f));
+            return vert(kind == DriftingLeaf ? stem : p, n, kind, seed, u, t);
+        };
+        Vertex base = point(.5f,0.f), tip = point(.5f,1.f);
+        Vertex left = point(0.f,.39f), right = point(1.f,.39f);
+        Vertex a = point(.16f,.73f), b = point(.84f,.73f), rib = point(.5f,.48f);
+        tri(base,left,rib); tri(left,a,rib); tri(a,tip,rib);
+        tri(tip,b,rib); tri(b,right,rib); tri(right,base,rib);
+    }
+
+    // Five cupped petals. The same silhouette is used by the camera, water
+    // reflection and shadow passes, including the gaps between petals.
+    void blossom(Vec3 stem, Vec3 axis, Vec3 side, float radius, float tint) {
+        Vec3 across = Cross(axis,side);
+        Vec3 centre = stem + axis*(.55f*radius);
+        Vertex heart = vert(centre, axis, Blossom, tint, .5f, 0.f);
+        float spin = tint*57.f;
+        for (int k = 0; k < 5; ++k) {
+            float a = spin + k*(.4f*pi);
+            Vec3 along = side*cosf(a) + across*sinf(a);
+            Vec3 width = Cross(axis,along);
+            float curl = .22f + .16f*sinf(3.7f*a);
+            auto point = [&](float u, float t) {
+                float x = (u-.5f)*.80f;
+                float lift = .31f*t + (.5f*x*x + (curl-.31f)*t*t);
+                Vec3 p = centre + (along*t + width*x + axis*lift)*radius;
+                Vec3 n = Normalize(axis - along*(curl*t) - width*x);
+                return vert(p,n,Blossom,tint,u,t);
+            };
+            Vertex last = point(.09f,.45f), next = point(.91f,.45f);
+            Vertex left = point(-.08f,.96f), right = point(1.08f,.96f);
+            Vertex tip = point(.5f,1.07f);
+            tri(heart,last,left); tri(heart,left,tip);
+            tri(heart,tip,right); tri(heart,right,next);
+        }
+    }
+
+    // Loose petals share a rounded outline. Airborne vertices carry a
+    // common launch point. Ground petals curl along the actual soil mesh.
+    void petal(Vec3 origin, float tint, bool airborne) {
+        float angle = tint*113.f, size = .032f + .033f*cell(int(tint*16777),121);
+        Vec3 along{cosf(angle),0,sinf(angle)}, across{-along.z,0,along.x};
+        auto point = [&](float u, float t) {
+            Vec3 p = origin;
+            if (!airborne) {
+                p = p + along*(size*(t-.5f)) + across*(size*.78f*(u-.5f));
+                p.y = clearingHeight(p.x,p.z) + .004f + .005f*t*t + .012f*fabsf(u-.5f);
+            }
+            Vec3 n = Normalize(Vec3{0,1,0} - across*((u-.5f)*1.04f) - along*(.25f*t));
+            return vert(p, n, airborne ? DriftingPetal : FallenPetal, tint, u,t);
+        };
+        Vertex base = point(.5f,0), left = point(-.08f,.46f), right = point(1.08f,.46f);
+        Vertex a = point(-.04f,1.02f), b = point(1.04f,1.02f), rib = point(.5f,.56f);
+        tri(base,left,rib); tri(left,a,rib); tri(a,b,rib); tri(b,right,rib); tri(right,base,rib);
+    }
+
+    // Keep the woody skeleton after leaf fall. Shoots start on the actual
+    // parent limb, including the forked outer twigs visible against the sky.
+    void broadleaf(float x, float z, float height, unsigned seed, float bloomTint = -1.f) {
+        auto saved = rng;
+        rng.seed(seed);
+        size_t first = v.size();
+        Vec3 root{x,clearingHeight(x,z)-.055f,z}, up{0,1,0};
+        float radius = height * .016f;
+        Vec3 lean{random(-.092f,.092f),0,random(-.064f,.064f)};
+        treeFoot(root, radius, lean);
+        Vec3 p = root;
+        std::array<Vec3,22> bole{};
+        bole[0] = root;
+        float spin = random(0,2*pi);
+        const float pigment = random(.14f,.82f);
+        // A separate stream keeps the original wood, leaves and autumn motion
+        // identical when changing the number or colour of flowers.
+        std::mt19937 blooms(seed ^ 0x8b6f125u);
+        auto draw = [&]{ return std::generate_canonical<float,24>(blooms); };
+        bool flowering = bloomTint >= 0.f;
+        for (int i = 0; i < 21; ++i) {
+            float f = i / 21.f;
+            float t = i < 4 ? .065f : .042f;
+            Vec3 sway{random(-.13f,.13f),0,random(-.13f,.13f)};
+            lean = lean*.85f + Vec3{random(-.068f,.068f),0,random(-.068f,.068f)};
+            p = p + (up + lean + sway)*(t*height);
+            bole[i+1] = p;
+            if (i < 3) continue;
+            spin += random(2.03f,2.78f);
+            Vec3 out{cosf(spin),0,sinf(spin)}, side{-out.z,0,out.x};
+            float span = height * random(.17f,.31f) * powf(1.f-f,.46f);
+            Vec3 joint = p + (out + up * random(.38f,1.57f)) * (.54f * span);
+            Vec3 end = joint + (out + up * random(.1f,1.32f) + side * random(-.6f,.6f)) * (.53f * span);
+            float thick = radius * (.09f + .34f*(1.f-f));
+            Vec3 kink = (joint+p)*.5f + (side*random(-.06f,.06f) + up*random(-.06f,.03f))*span;
+            Vec3 elbow = (joint+end)*.5f + side*(random(-.08f,.08f)*span);
+            std::array<Vec3,5> arm{p,kink,joint,elbow,end};
+            limb<6>(arm,thick,thick*.15f,random());
+            for (int j = 0; j < 6; ++j) {
+                float station = 1.f + j*.59f;
+                int index = int(station);
+                Vec3 start = arm[index] + (arm[index+1]-arm[index])*(station-index);
+                float s = (j%2 ? 1.f : -1.f) * random(.48f,1.11f);
+                Vec3 fork = start + (out * random(.28f,.97f) + side*s + up*random(.21f,1.13f)) * (span*.45f);
+                Vec3 crook = (start+fork)*.5f + (out*random(-.065f,.065f) - up*.056f)*span;
+                limb<4>(std::array{start,crook,fork},thick*.42f,thick*.08f,random());
+                for (int k = 0; k < 5; ++k) {
+                    float b = .245f + k*.188f;
+                    Vec3 bud = b < .5f ? start + (crook-start)*(2*b) : crook + (fork-crook)*(2*b-1);
+                    float a = spin + k*2.4f + random(-.42f,.42f);
+                    Vec3 axis{cosf(a),random(.12f,1.47f),sinf(a)};
+                    Vec3 shoot = Normalize(axis + Normalize(fork-start)*1.04f) * (height * random(.041f,.091f));
+                    Vec3 node = bud + shoot*.55f + (side*random(-.009f,.009f)-up*.007f)*height;
+                    limb<3>(std::array{bud,node,bud+shoot},thick*.18f,.0012f,random());
+                    if (random() < .13f) blade(bud + shoot, {}, {}, random(), DriftingLeaf);
+                    float cluster = .6f*bloomTint + .22f*draw();
+                    for (int l = 0; l < 11; ++l) {
+                        a += 2.4f;
+                        float petiole = .11f + .089f*l;
+                        Vec3 stem = petiole < .55f ? bud + (node-bud)*(petiole/.55f)
+                                                  : node + (bud+shoot-node)*((petiole-.55f)/.45f);
+                        Vec3 axis = Normalize(Vec3{cosf(a),random(-1.1f,.68f),sinf(a)});
+                        Vec3 side = Normalize(Cross(axis,Vec3{random(-.6f,.6f),1.f,random(-.6f,.6f)}));
+                        float size = random(.103f,.185f);
+                        blade(stem, axis*size, side*(size*random(.54f,.85f)), pigment*.36f + random()*.64f,
+                              flowering ? FloweringLeaf : Broadleaf);
+                        if (flowering) {
+                            float tint = cluster + .18f*draw();
+                            blossom(stem,axis,side,.043f+.032f*draw(),tint);
+                            if (draw() < .076f) petal(stem,tint,true);
+                            if (draw() < .45f) {
+                                // Scatter below the actual crowns, with a small
+                                // downwind bias and pockets of petals near the roots.
+                                float az = 2.f*pi*draw(), dist = 1.36f*draw()*draw();
+                                Vec3 centre = root + (stem-root)*(.32f+.88f*draw());
+                                centre = centre + Vec3{dist*cosf(az)+.29f,0,dist*sinf(az)+.13f};
+                                if (hypotf(centre.x-x,centre.z-z) > radius*1.3f)
+                                    petal(centre,cluster+.18f*draw(),false);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        limb<11>(bole,radius,.004f,pigment);
+        trees.push_back({first,v.size(),root,height,true});
+        rng = saved;
+    }
+
     // Lush 3D Alpine Spruce / Fir with crossed multi-layered drooping boughs
     enum class Crown { Spruce, Pine, Sapling };
 
@@ -1094,6 +1385,10 @@ struct Builder {
         float narrow = random(.07f, open ? .37f : .24f);
         bool close = hypotf(x, z) < 34.f;
         log(base, top, h * .014f, h * .0017f, Trunk, close ? 12 : 7, close ? 6 : 1, close ? h * .012f : 0.f);
+        if (close && h > 2.8f) {
+            Vec3 slope = lean * (1.f / (h * .99f));
+            treeFoot(base + Vec3{0,.22f,0} + slope * .22f, h * .014f, slope);
+        }
 
         int whorls = open ? (h > 5.f ? 16 : 11) : (h > 6.5f ? 22 : (h > 4.2f ? 17 : 13));
         for (int j = 0; j < whorls; ++j) {
@@ -1120,7 +1415,33 @@ struct Builder {
                 Vec3 root = whorlCenter + Vec3{0.f, h * random(.022f, .052f), 0.f};
                 Vec3 mid  = root + dir * (len * .46f) - Vec3{0.f, droopMid, 0.f};
                 Vec3 tip  = root + dir * len          - Vec3{0.f, droopTip, 0.f};
-                if (close && (open || j % 2 == 0) && f < .78f)
+                if (close && h > 2.8f) {
+                    // Exposed whorls need wood all the way to the crown. Follow
+                    // the same bend as the trunk instead of a straight centreline.
+                    Vec3 axis = Normalize(top-base);
+                    Vec3 bow = Cross(axis, Normalize(Cross(axis, Vec3{1,0,0})));
+                    float t = std::min(1.f,(root.y-base.y)/(h*.99f));
+                    root = base + (top-base)*t + bow*(h*.012f*sinf(t*pi));
+                    // Keep the same random stream for the older primary boughs.
+                    bool primary = (open || j % 2 == 0) && f < .78f;
+                    float grain = primary ? random() : cell(j*87,k);
+                    float crook = primary ? random() : cell(k*53,j);
+                    float thickness = h * (.0006f + .0028f*(1.f-f)) * (.66f + .56f*grain);
+                    Vec3 up{0,1,0};
+                    Vec3 joint = (root+mid)*.5f + (side*(crook-.5f)+up*(grain-.37f))*(len*.16f);
+                    Vec3 elbow = (mid+tip)*.5f - (side*(grain-.5f)+up*.29f)*(len*.15f);
+                    limb<4>(std::array{root,joint,mid,elbow,tip},thickness,.0016f,grain);
+                    if (h > 4.5f && len > .46f) {
+                        for (int m = 0; m < 3; ++m) {
+                            float v = cell(j*76+m,k*83+int(len*70));
+                            Vec3 bud = m == 0 ? joint : m == 1 ? mid : elbow;
+                            Vec3 twig = dir*(len*(.14f+.10f*v)) + side*((m%2?1.f:-1.f)*spread*(.52f-.12f*m));
+                            Vec3 end = bud + twig + up*(len*(v-.52f)*.29f);
+                            Vec3 bend = (bud+end)*.5f + (side*(v-.5f)-up*.41f)*(len*.096f);
+                            limb<3>(std::array{bud,bend,end},thickness*.31f,.0012f,grain);
+                        }
+                    }
+                } else if (close && (open || j % 2 == 0) && f < .78f)
                     log(root, tip, h * .004f * (1.f - f), .003f, Trunk, 5, 2, -.012f);
                 Vec3 norm = Normalize(dir * .48f + Vec3{0.f, .86f, 0.f});
 
@@ -1175,7 +1496,9 @@ struct Builder {
     }
 
     void fir(const FirModel& model, float x, float z, float height, float yaw) {
-        Vec3 root{x, groundHeight(x, z) - .028f, z};
+        Vec3 root{x, clearingHeight(x, z) - .028f, z};
+        bool mature = height > 4.f;
+        if (mature) root.y -= height * .010f;
         const float c = cosf(yaw), s = sinf(yaw);
         auto rotate = [&](Vec3 p) { return Vec3{c * p.x - s * p.z, p.y, s * p.x + c * p.z}; };
         size_t first = v.size();
@@ -1184,9 +1507,17 @@ struct Builder {
                 const auto& p = part.vertices[index];
                 float crownLight = part.material >= MatureFirBark ?
                     .60f + .40f * smooth(.016f, .15f, hypotf(p.position.x, p.position.z)) : .50f;
-                v.push_back(vert(root + rotate(p.position) * height, rotate(p.normal), part.material, crownLight, p.u, p.v));
+                Vec3 pos = root + rotate(p.position) * height;
+                // The scanned trees include a flat apron of soil tilted with
+                // the original scan. Bury its rim, keeping the bole intact.
+                if (mature && p.position.y < .045f) {
+                    float rim = smooth(.009f, .019f, hypotf(p.position.x, p.position.z));
+                    pos.y -= height * .025f * rim * (1.f - smooth(.024f,.045f,p.position.y));
+                }
+                v.push_back(vert(pos, rotate(p.normal), part.material, crownLight, p.u, p.v));
             }
         }
+        if (mature) treeFoot(root, height*.011f, {});
         trees.push_back({first, v.size(), root, height});
     }
 
@@ -1292,8 +1623,16 @@ struct Builder {
                 pine(x, z, parent.height * (.19f + .38f * unit(saplings)), Crown::Sapling);
             }
         }
+        // Frame the clearing, leaving the ridge and moon visible between crowns.
+        broadleaf(-5.6f, 3.8f, 6.45f, 171, .18f);
+        broadleaf( 7.0f, 3.4f, 5.92f, 217, .88f);
+        broadleaf(-8.0f, 6.5f, 4.68f, 1201);
+        broadleaf( 9.1f, 5.5f, 7.24f, 361);
+        broadleaf(-6.4f,-2.9f, 6.78f, 413, .45f);
+        broadleaf( 7.6f,-5.3f, 5.85f, 719);
+        broadleaf( 1.9f,-11.6f,7.53f, 1024);
         if (surface.size) {
-            constexpr float spacing = 1.84f;
+            constexpr float spacing = 1.30f;
             for (float z0 = 79.f; z0 < 217.f; z0 += spacing) {
                 for (float x0 = -159.f; x0 < 159.f; x0 += spacing) {
                     float x = x0 + unit(scatter) * spacing, z = z0 + unit(scatter) * spacing;
@@ -1301,7 +1640,7 @@ struct Builder {
                     if (unit(scatter) > cover * smooth(79.f, 111.f, z) * (1.f - smooth(202.f, 217.f, z))) continue;
                     float y = groundHeight(x, z);
                     if (y > 42.f) continue;
-                    float height = (.52f + 1.38f * unit(scatter)) * (.76f + .36f * cover);
+                    float height = (.45f + 1.06f * unit(scatter)) * (.76f + .36f * cover);
                     float spread = .142f + .19f * unit(scatter);
                     distantConifer(x, y, z, height, spread, unit(scatter), unit(scatter) * 2.f * pi);
                 }
@@ -1440,6 +1779,27 @@ void loadMountainElevation(const std::filesystem::path& path) {
     for (size_t i = 0; i < mountainHeights.size(); ++i) {
         unsigned sample = (unsigned(pixels[2 * i]) << 8) | pixels[2 * i + 1];
         mountainHeights[i] = float(sample) * (mountainElevationRange / 65535.f);
+    }
+
+    // Recover the escarpments softened by resampling. Local relief keeps
+    // the extra ridges aligned to the surveyed spurs and drainage channels.
+    if (width < 512 || depth < 512) return;
+    const auto survey = mountainHeights;
+    for (unsigned j = depth / 2; j + 12 < depth; ++j) {
+        for (unsigned i = 12; i + 12 < width; ++i) {
+            size_t k = size_t(j) * width + i;
+            float y = survey[k];
+            if (y < 11.f) continue;
+            auto highPass = [&](unsigned d) {
+                return y - .25f * (survey[k-d] + survey[k+d] + survey[k-width*d] + survey[k+width*d]);
+            };
+            float x = float(i) * (2.f * mountainHalfSpan / width);
+            float z = float(j) * (2.f * mountainHalfSpan / depth);
+            float strata = ridgedFbm(.29f*x + .08f*z, .16f*z - .03f*x);
+            float relief = .86f * highPass(4) + .38f * highPass(12);
+            mountainHeights[k] += smooth(11.f, 34.f, y) *
+                                  (std::clamp(relief, -1.05f, 1.05f) + .94f * (strata - .48f));
+        }
     }
 }
 

@@ -14,7 +14,8 @@ WeatherHudLayout WeatherHudLayout::ForWindow(int windowWidth, int windowHeight, 
 int WeatherHudLayout::ControlAt(double cursorX, double cursorY) const {
     if (cursorX < x || cursorX >= x + width * scale ||
         cursorY < y || cursorY >= y + height * scale) return HudControls::None;
-    if (cursorY >= y + 159.f * scale) return HudControls::Resolution;
+    if (cursorY >= y + 233.f * scale) return HudControls::Resolution;
+    if (cursorY >= y + 153.5f * scale) return HudControls::Season;
     return cursorY < y + 79.5f * scale ? HudControls::Time : HudControls::Weather;
 }
 
@@ -49,8 +50,9 @@ void WeatherHud::Init(const std::string& vertexPath, const std::string& fragment
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 }
 
-void WeatherHud::UpdateLabels(float scale, RenderSize scene) {
-    if (labelScale == scale && labelSize.width == scene.width && labelSize.height == scene.height) return;
+void WeatherHud::UpdateLabels(float scale, RenderSize scene, int precipitation) {
+    if (labelScale == scale && labelSize.width == scene.width && labelSize.height == scene.height &&
+        labelPrecipitation == precipitation) return;
     auto px = [scale](int units) { return int(std::lround(units * scale)); };
     const int width = px(int(WeatherHudLayout::width)), height = px(int(WeatherHudLayout::height));
     BITMAPINFO info{};
@@ -83,19 +85,24 @@ void WeatherHud::UpdateLabels(float scale, RenderSize scene) {
     auto oldFont = SelectObject(dc, heading);
     draw(L"时间", 18, 12, 282, DT_LEFT);
     draw(L"天气", 18, 86, 282, DT_LEFT);
-    draw(L"渲染分辨率", 18, 165, 282, DT_LEFT);
+    draw(L"季节", 18, 160, 282, DT_LEFT);
+    draw(L"渲染分辨率", 18, 239, 282, DT_LEFT);
     SelectObject(dc, small);
     for (int row = 0; row < 2; ++row) {
         const wchar_t* left  = row == 0 ? L"白天" : L"晴朗";
         const wchar_t* mid   = row == 0 ? L"夕阳" : L"阴天";
-        const wchar_t* right = row == 0 ? L"夜晚" : L"雨天";
+        const wchar_t* right = row == 0 ? L"夜晚" : precipitation == 0 ? L"雨天" : precipitation == 1 ? L"雨夹雪" : L"雪天";
         int y = 58 + row * 74;
         draw(left, 18, y, 282, DT_LEFT);
         draw(mid, 18, y, 282, DT_CENTER);
         draw(right, 18, y, 282, DT_RIGHT);
     }
+    draw(L"春", 18, 206, 282, DT_LEFT);
+    draw(L"夏", 87, 206, 127, DT_CENTER);
+    draw(L"秋", 173, 206, 213, DT_CENTER);
+    draw(L"冬", 18, 206, 282, DT_RIGHT);
     std::wstring sizeText = std::to_wstring(scene.width) + L" × " + std::to_wstring(scene.height);
-    draw(sizeText.c_str(), 120, 168, 282, DT_RIGHT);
+    draw(sizeText.c_str(), 120, 242, 282, DT_RIGHT);
     for (int i = 0; i < int(renderPresets.size()); ++i) {
         int left = WeatherHudLayout::buttonX + i * WeatherHudLayout::buttonStride;
         RECT bounds{px(left), px(WeatherHudLayout::buttonY), px(left + WeatherHudLayout::buttonStride),
@@ -122,6 +129,7 @@ void WeatherHud::UpdateLabels(float scale, RenderSize scene) {
     glPixelStorei(GL_UNPACK_ALIGNMENT, alignment);
     labelScale = scale;
     labelSize = scene;
+    labelPrecipitation = precipitation;
 }
 
 void WeatherHud::Draw(const WeatherHudLayout& layout, RenderSize display, RenderSize scene, const HudControls& controls) {
@@ -133,13 +141,14 @@ void WeatherHud::Draw(const WeatherHudLayout& layout, RenderSize display, Render
     shader.SetVec2("buttonOrigin", float(layout.buttonX), float(layout.buttonY));
     shader.SetVec2("buttonSize", float(layout.buttonStride), float(layout.buttonHeight));
     shader.SetFloat("panelScale", layout.scale);
-    shader.SetVec2("values", controls.dayPhase, controls.weather);
+    shader.SetVec3("values", controls.dayPhase, controls.weather, controls.season);
     shader.SetInt("focus", controls.focus);
     shader.SetInt("preset", controls.preset);
     shader.SetInt("hoveredPreset", controls.hoveredPreset);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, labels);
-    UpdateLabels(std::max(1.f, layout.scale), scene);
+    float snow = controls.SnowFraction();
+    UpdateLabels(std::max(1.f, layout.scale), scene, snow < .05f ? 0 : snow < .95f ? 1 : 2);
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glDrawArrays(GL_TRIANGLES, 0, 3);

@@ -3,6 +3,9 @@ in vec3 worldPos,worldNormal;
 in vec2 texcoord;
 flat in int material;
 in float tint;
+in float trunkHeight;
+in float retention;
+flat in float deciduous;
 
 layout(binding=0) uniform sampler3D noiseAtlas;
 layout(binding=1) uniform sampler2D moonShadowNear;
@@ -26,6 +29,7 @@ uniform float clockTime;
 uniform vec3 skyWeights, skyAngles, directLight, shadowDirection;
 uniform vec3 duskSky, stormTint, sunDirection;
 uniform vec3 cloudShadow;
+uniform vec3 seasons; // spring, autumn, winter
 uniform vec2 skyWeather;
 uniform float hearthGlow, surfaceWetness, meadowCoverSpan, mountainMapSpan;
 uniform bool prefilteredSky, mappedMountain;
@@ -265,13 +269,15 @@ vec3 diffuseBRDF(vec3 base, vec3 n, vec3 v, vec3 l, float rough, float f0) {
 }
 
 void main() {
+    if (retention < 0.0) discard;
     vec3 p = worldPos;
     vec3 n = normalize(worldNormal);
     vec3 geometricNormal = n;
     vec3 toEye = eye - p;
     vec3 v = normalize(toEye);
     bool meadowPlant = material == 1 || material == 8 || material == 27 || (material >= 15 && material <= 17);
-    bool foliage = meadowPlant || material == 2 || material == 14 || material == 18 || material == 21 || material == 26;
+    bool foliage = meadowPlant || material == 2 || material == 14 || material == 18 || material == 21 ||
+                   material == 26 || material == 31 || material == 32 || material == 35 || material == 36;
     if (foliage && dot(n, v) < 0.0) n = -n;
     float radius = length(p.xz);
 
@@ -284,6 +290,7 @@ void main() {
     float coverage = 1.0;
     float daylight = 1.0 - skyWeights.z;
     float roots = 0.0, groundPorosity = 0.0;
+    float spring = seasons.x, autumn = seasons.y, winterCover = seasons.z;
 
     if (material == 0) {
         ao *= (1.0 - min(.72, 1.85 * texcoord.x)) * (1.0 - .78 * texcoord.y);
@@ -295,6 +302,8 @@ void main() {
             damp = smoothstep(.29, .69, texture(noiseAtlas, vec3(p.xz * .083 + .18, .37)).g);
             meadowCol = sampleNoTile(alpineMap, p.xz * .22 + vec2(.31, .66), .61);
             meadowCol *= mix(vec3(1.0), mix(vec3(.99, 1.02, .66), vec3(.48, .82, .39), damp), daylight);
+            meadowCol *= vec3(1.0) + spring * vec3(-.22, .34, -.19)
+                       + autumn * mix(vec3(.67,-.14,-.51), vec3(.42,.02,-.35), damp);
         }
         if (mountain < 1.0) {
             // Near the fire, separate the bare soil from the modeled leaf litter.
@@ -323,6 +332,9 @@ void main() {
             base = mix(meadowCol * vec3(.86, .98, .74), floorCol * vec3(.96, .88, .78), earthMask);
             // Fallen needles replace the sun-loving meadow under dense crowns.
             base = mix(base, floorCol * vec3(.60, .51, .40), texcoord.y * .83);
+            base *= 1.0 + autumn * texcoord.y * vec3(.45, .06, -.15);
+            float litter = smoothstep(.012,.22,texcoord.x + .065*(soilVariation-.5));
+            base = mix(base, floorCol * vec3(.34,.26,.19), litter * (1.0-mountain));
             // Ash spreads between the stones and thins into the surrounding soil.
             float ashEdge = radius + .74 * (soilVariation - .5);
             float scorch = smoothstep(.88, 1.94, ashEdge);
@@ -364,13 +376,23 @@ void main() {
             vec4 surface = vec4(0.0);
             if (survey > 0.0) surface = texture(cliffMaterials, vec3(.5 + p.xz / mountainMapSpan, 1.0));
             float exposedSlope = 1.0 - smoothstep(.52, .92, geometricNormal.y);
-            float detailStrength = mix(.68, mix(.55, 1.16, exposedSlope) * (1.0 - .70 * surface.a), survey);
+            float detailStrength = mix(.68, mix(.65, 1.22, exposedSlope) * (1.0 - .70 * surface.a), survey);
             vec3 rockNormal = triplanarNormal(cliffNormal, q, geometricNormal, weights, detailStrength);
-            n = normalize(mix(n, rockNormal, mountain));
-
-            // Realistic Alpine snowline: settles on gentler ledges & upper couloirs, bare granite on steep crags
-            float snowHeight = p.y + 4.2 * sin(p.x * .13 + p.z * .08) + 9.5 * strata + 4.5 * (microRidge - .5);
-            float snow = smoothstep(53.0, 68.0, snowHeight) * smoothstep(.28, .69, geometricNormal.y + .18 * strata);
+            // Jointed outcrops cross the DEM at an oblique dip. Keep their
+            // relief below the survey scale and out of the forest patches.
+            vec3 seam = vec3(p.x + .27*p.y, p.y - .24*p.x + .12*p.z, p.z);
+            vec2 fracture = texture(noiseAtlas, seam * vec3(.061,.115,.057) + .027*microRidge).rg;
+            float layers = abs(fracture.g - .46) * 2.0;
+            float cleft = smoothstep(.52, .91, fracture.x + .22 * layers);
+            float stone = (1.0 - surface.a) * smoothstep(12.,34.,p.y);
+            vec3 face = normalize(mix(rockNormal, geometricNormal, .28 * stone));
+            float shelter = clamp(texcoord.x * 4.5, 0.0, 1.0);
+            float snowline = 51.0 - 17.0*spring + 2.0*autumn - 48.0*winterCover;
+            float snowHeight = p.y + 7.5*shelter + 7.0*(microRidge-.5) + 3.2*layers
+                             + 2.6*(fracture.x-.5) - 3.3*geometricNormal.z;
+            float ledge = smoothstep(.49, .88, geometricNormal.y + .12*(face.y-.5)
+                                 + .10*shelter - .12*cleft + .045*winterCover);
+            float snow = smoothstep(snowline - 3.0, snowline + 5.0, snowHeight) * ledge;
             vec3 granite = vec3(.036, .044, .056) + rock * .76 * (.72 + .55 * microRidge);
             float snowSun = max(dot(geometricNormal, sunDirection), 0.0);
             float sunsetWarmth = skyWeights.y * (1.0 - duskSky.x) *
@@ -386,19 +408,53 @@ void main() {
                 float relief = mix(.64, 1.32, smoothstep(.055, .34, grains));
                 // Separate high-albedo snow in the survey from weathered rock.
                 // Fractures and deep gullies retain darker stone and talus.
-                float snowCover = smoothstep(.33, .57, surface.b);
+                float snowCover = max(snow, smoothstep(.33, .57, surface.b) * (.52+.48*ledge));
                 vec3 graniteTint = mix(vec3(.48, .54, .62), vec3(.86, .83, .77), microRidge);
                 vec3 weathered = surface.rgb * mix(graniteTint, vec3(.44, .60, .45), surface.a);
-                weathered *= mix(1.0, relief, .42 + .58 * exposedRock) * (1.0 - min(.46, texcoord.x * 1.34));
+                weathered *= mix(1.0, relief, .42 + .58 * exposedRock) * (1.0 - .43*shelter);
+                weathered *= mix(vec3(1.), vec3(.73,.78,.87) * (1.1 + .28 * layers - .48 * cleft), stone);
+                weathered *= 1.0 + surface.a * (spring * vec3(-.20,.16,-.16) + autumn * vec3(.81,.03,-.29));
                 vec3 surveyColor = mix(weathered, snowCol, snowCover);
                 alpineCol = mix(alpineCol, surveyColor, survey);
                 snow = mix(snow, snowCover, survey);
             }
+            n = normalize(mix(n, mix(face, geometricNormal, snow * .84), mountain));
             base = mix(base, alpineCol, mountain);
-            rough = mix(rough, mix(.82, .36, snow), mountain);
-            f0 = mix(f0, mix(.035, .06, snow), mountain);
+            rough = mix(rough, mix(.82, .69, snow), mountain);
+            f0 = mix(f0, mix(.035, .025, snow), mountain);
         }
-    } else if (material == 28) {
+    } else if (material == 35 || material == 36 || material == 37) {
+        // Pigment pools in the throat of the blossom. Outer petals thin to
+        // translucent pink and ivory, picking up light from both sides.
+        float x = texcoord.x-.5, t = texcoord.y;
+        // A rounded, slightly notched lip, shared with depth.frag.
+        float margin = min(.49-.84*(t-.55)*(t-.55)-abs(x),
+                           1.-t-1.39*x*x-.085*max(0.,1.-abs(x)*10.));
+        float fw = max(.015,fwidth(margin));
+        if (margin < 0.) discard;
+        coverage = clamp(.5+margin/fw,0.,1.);
+        float r = length(vec2(.8*x,t));
+        float a = atan(x,max(t,.001));
+        float cream = smoothstep(.11,.94,tint);
+        vec3 edge = mix(vec3(.99,.39,.55),vec3(1.,.89,.81),cream);
+        vec3 centre = mix(vec3(.54,.025,.105),vec3(.98,.29,.28),cream);
+        float veins = sin(28.*a + 2.1*sin(5.*a) + 1.9*r);
+        base = mix(centre,edge,smoothstep(.025,.69,r)) * (.93+.06*veins+.07*cos(6.*x));
+        if (material == 35) {
+            float filament = abs(fract(a*2.52+.5)-.5);
+            float end = .235 + .052*sin(15.*a+44.*tint);
+            float pollen = 1.-smoothstep(.02,.052,length(vec2(filament*.57,r-end)));
+            float thread = (1.-smoothstep(.01,.045,filament))*(1.-smoothstep(end-.04,end,r));
+            base = mix(base,vec3(.96,.54,.12),max(.36*thread,pollen));
+            base = mix(base,vec3(.87,.29,.065),1.-smoothstep(.065,.12,r));
+        } else if (material == 37) {
+            base *= .62+.34*fract(tint*93.61);
+        }
+        ao = material == 37 ? .74 : .94;
+        rough = .68;
+        f0 = .025;
+        sss = material == 37 ? .055 : .47;
+    } else if (material == 28 || material == 31 || material == 32 || material == 33) {
         vec2 leaf = texcoord;
         float margin = abs(leaf.x - .5) * 2.0;
         float veins = leaf.y * 6.8 - margin * 1.25;
@@ -410,8 +466,16 @@ void main() {
         vec3 orange = mix(vec3(.084, .024, .006), vec3(.38, .107, .018), smoothstep(.08, .56, tint));
         base = mix(orange, vec3(.48, .33, .046), smoothstep(.48, .94, tint));
         base *= (.53 + .54 * pigment + .13 * rib + .07 * twigs) * (1.0 - .24 * pow(margin, 3.0));
+        if (material != 28) {
+            vec3 fresh = mix(vec3(.028,.095,.012), vec3(.14,.275,.041), tint);
+            fresh *= vec3(1.0) + spring * vec3(.13,.39,.12);
+            vec3 amber = mix(vec3(.52,.055,.008),vec3(.91,.46,.024), smoothstep(.14,.84,tint));
+            float copper = material == 31 ? smoothstep(.14,1.0,autumn + winterCover + .26*(.5-tint)) : 1.0;
+            base = mix(fresh, amber, copper) * (.69 + .36*pigment + .12*rib + .07*twigs);
+            ao = material == 33 ? .67 : .84;
+        }
         rough = mix(.84, .69, pigment);
-        sss = .16;
+        sss = material == 31 || material == 32 ? .38 : .16;
     } else if (material == 1 || material == 8 || material == 15) {
         vec3 deepGreen = vec3(.042, .096, .032);
         vec3 olive     = vec3(.110, .180, .042);
@@ -423,6 +487,10 @@ void main() {
         base = mix(living, dryStraw, smoothstep(.69, .99, tint));
         if (material == 8) base = mix(vec3(.24, .255, .10), vec3(.54, .38, .12), tint);
         if (material == 15) base = mix(vec3(.097, .137, .080), vec3(.163, .208, .121), tint);
+        float senescence = autumn + winterCover;
+        base = mix(base, living * vec3(.98,1.62,.72), spring * (.58 + .30 * growth));
+        vec3 straw = mix(vec3(.20,.061,.013),vec3(.51,.295,.064),clamp(.72*tint+.47*growth,0.,1.));
+        base = mix(base, straw, senescence * (.97-.20*growth));
         float h = clamp(texcoord.y, 0.0, 1.0);
         // Thin blades become nearly black at grazing view angles when their
         // root AO and low sunset irradiance are multiplied together. Keep a
@@ -523,6 +591,8 @@ void main() {
     } else if (material == 25) {
         base = mix(vec3(.092, .063, .041), vec3(.198, .153, .106), tint);
         rough = .91;
+    } else if (material == 30) {
+        ao = .40 + .60*tint;
     } else if (material == 3 || material == 5) {
         vec2 buv = vec2(texcoord.x * 2.4 + tint, texcoord.y * .95);
         vec3 bark = texture(barkMap, buv).rgb;
@@ -666,6 +736,86 @@ void main() {
         rough = mix(rough, .95, charMask);
     }
 
+    // Project the same bark across the bole and collar, including the
+    // scanned trunks, so the join is not visible at the end of the root mesh.
+    if (material == 30 || (trunkHeight < .115 && (material == 3 || material == 20 ||
+                                                  material == 23 || material == 24))) {
+        float blend = material == 30 ? 1.0 : 1.0 - smoothstep(.055, .115, trunkHeight);
+        vec3 weight = pow(abs(geometricNormal),vec3(3.0));
+        weight /= max(.001, dot(weight,vec3(1)));
+        vec3 q = p * vec3(2.8,1.65,2.8);
+        vec3 wood = texture(barkMap,q.zy).rgb * weight.x + texture(barkMap,q.xy).rgb * weight.z
+                  + texture(barkMap,q.xz).rgb * weight.y;
+        float grain = dot(wood,vec3(.25,.65,.10));
+        float moss = smoothstep(.55,.89, texture(noiseAtlas,p*.76).g + .22*geometricNormal.y);
+        vec3 bark = mix(wood * vec3(.54,.46,.40), vec3(.048,.064,.021)*(.55 + 2.7*grain), .65*moss);
+        base = mix(base, bark, blend);
+        n = normalize(mix(n, heightNormal(geometricNormal, grain, .0045), blend));
+        f0 = mix(f0, .028, blend);
+        rough = mix(rough, .91, blend);
+    }
+    bool needles = material == 2 || material == 14 || material == 18 || material == 21;
+    if (needles) {
+        // New shoots are lighter than older boughs.
+        base *= 1.0 + spring * vec3(.44,.46,-.05) * smoothstep(.25,.89,tint)
+                    + autumn * vec3(.26,-.055,-.18) - winterCover*vec3(.06,.16,.04);
+        if (deciduous > .5) {
+            float light = dot(base, vec3(.23,.68,.09));
+            float hue = .5 + .5*sin(2.3*p.y + .78*p.x + 1.76*p.z + tint*3.1);
+            vec3 gold = mix(vec3(3.4,.78,.075), vec3(3.8,2.08,.19), hue);
+            base = mix(base, gold * (.022 + .86*light), autumn + winterCover);
+            sss += .095 * (autumn + winterCover);
+        }
+    } else if (material == 26 || material == 27 || material == 16 || material == 17) {
+        vec3 rust = mix(vec3(.154,.038,.007),vec3(.58,.21,.026),tint);
+        base = mix(base, rust, autumn * .91);
+        if (material == 16) base = mix(base, vec3(.96,.87,.62), spring * smoothstep(.25,.66,tint));
+        else base *= 1.0 + spring * vec3(-.14,.28,-.15);
+    } else if (material == 28) {
+        base *= 1.0 + autumn * vec3(.42,.03,-.20) - spring * vec3(.40,.15,.27);
+    }
+
+    // Wind-scoured patches and sheltered drifts. The hot stone ring melts
+    // the snow locally. Snow on boughs follows needle clusters, not card edges.
+    bool bark = material == 3 || (material >= 19 && material <= 24 && material != 21);
+    if (winterCover > .0 && ((material == 0 && radius < 54.) || needles || meadowPlant || material == 26 ||
+                              bark || material == 4 || material == 12 || material >= 28)) {
+        float snow = 0.0;
+        float grain = texture(noiseAtlas, p * .88).g;
+        float powder = texture(noiseAtlas, p * .159).g;
+        if (material == 0) {
+            float drift = .38 * powder + .17 * grain - .20 * texcoord.y;
+            float fine = texture(noiseAtlas,p * 3.14).g;
+            float edge = radius + 1.16*(powder-.5) + .45*(grain-.5) + .21*(fine-.5);
+            float melt = smoothstep(1.53, 2.04, edge - .16*hearthGlow) * smoothstep(1.18,1.55,radius);
+            float depth = winterCover * 1.18 + drift - .26;
+            float fill = smoothstep(.38, .92, depth);
+            snow = fill * melt * smoothstep(.44,.88,geometricNormal.y) * (1.0-smoothstep(34.,54.,radius));
+            if (radius < 48.) {
+                vec3 relief = heightNormal(geometricNormal, powder + .16*grain + .028*fine, .061);
+                n = normalize(mix(n, relief, snow*.88));
+            }
+        } else if (bark) {
+            // Narrow streaks of settled snow on the upper sides of bare limbs.
+            snow = smoothstep(.36,.89,geometricNormal.y + .23*(grain-.5)) *
+                   smoothstep(.4,.95,winterCover) * smoothstep(.03,.16,trunkHeight);
+        } else if (needles) {
+            float hold = .40*abs(geometricNormal.y) + .49*powder + .28*grain;
+            snow = smoothstep(.43,.86,hold + .67*(winterCover-1.0)) * .90 * winterCover;
+            n = normalize(mix(n, vec3(0,1,0), .52*snow));
+        } else if (meadowPlant || material == 26) {
+            snow = smoothstep(.51,.96,winterCover) * (.13 + .48*powder);
+        } else {
+            snow = smoothstep(.32,.86,geometricNormal.y + .54*(powder-.5) + .32*(grain-.5)
+                              - .83*(1.0-winterCover)) * winterCover * smoothstep(1.35,2.26,radius);
+        }
+        vec3 ice = mix(vec3(.54,.64,.78),vec3(.83,.88,.93), .64*powder+.36*grain);
+        base = mix(base, ice, snow);
+        sss *= 1.0 - .84*snow;
+        rough = mix(rough, .76, snow);
+        f0 = mix(f0, .023, snow);
+        ao = mix(ao, sqrt(ao), snow * .85);
+    }
     if (surfaceWetness > .001) {
         float wet = surfaceWetness * (foliage ? .59 : .88);
         float porosity = foliage ? .16 : .54;
@@ -751,6 +901,6 @@ void main() {
     ambientLight = vec4(ambient, 1.0);
     // Reserve alpha for the contact pass. Exclude luminous wood and embers.
     bool receiver = material == 0 || material == 3 || material == 4 ||
-                    material == 9 || material == 12 || material == 29;
+                    material == 9 || material == 12 || material == 29 || material == 30;
     directFireLight = vec4(fireLit, receiver ? 1.0 : 0.0);
 }

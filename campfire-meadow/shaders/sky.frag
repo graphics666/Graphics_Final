@@ -1,7 +1,7 @@
 #version 430 core
 layout(binding = 3) uniform sampler2DArray skies;
 uniform vec3 rightAxis, upAxis, frontAxis;
-uniform vec3 sunDirection;
+uniform vec3 sunDirection, moonDirection;
 uniform vec2 resolution, projection, skyWeather;
 uniform vec3 skyWeights, skyAngles, duskSky, stormTint;
 layout(location = 0) out vec4 color;
@@ -39,7 +39,17 @@ void main() {
                 float sky = smoothstep(.08, .35, blue) * smoothstep(.01, .55, rd.y);
                 photo *= mix(vec3(1.55, 1.62, 1.69), vec3(.64, 1.22, 1.95), sky);
             }
-            if (i == 2) photo *= vec3(1.0, 1.12, 1.38);
+            if (i == 2) {
+                // The HDR panorama includes a clipped core and a broad camera
+                // flare. Compress just that halo before the bloom pass.
+                float angle = length(rd - moonDirection);
+                float halo = 1.0 - smoothstep(.012, .37, angle);
+                float luminance = dot(photo, vec3(.2126,.7152,.0722));
+                photo *= vec3(1.0, 1.12, 1.38) / (1.0 + halo * (1.8 + 7.8 * luminance));
+                float edge = max(.00045, fwidth(angle) * .75);
+                float disc = 1.0 - smoothstep(.0057-edge, .0057+edge, angle);
+                photo = mix(photo, vec3(1.04, 1.10, 1.14), disc);
+            }
             if (i == 1) {
                 float lowSky = exp(-max(rd.y - .15, 0.0) * 5.2);
                 float towardSunset = pow(max(0.0, dot(rd, sunDirection)), 4.8);
