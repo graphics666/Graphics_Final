@@ -109,7 +109,7 @@ void onKey(GLFWwindow* w, int key, int, int action, int) {
             if (action == GLFW_PRESS)
                 controls.preset = std::clamp(controls.preset + step, 0, int(renderPresets.size()) - 1);
         } else {
-            float& value = controls.focus == HudControls::Time ? controls.dayPhase : controls.weather;
+            float& value = controls.Slider(controls.focus);
             value = std::clamp(value + step * .035f, 0.f, 1.f);
         }
     }
@@ -130,8 +130,8 @@ void pointerInput(State& s, const WeatherHudLayout& layout, double x, double y, 
         s.activeControl = controls.focus = layout.ControlAt(x, y);
         if (controls.hoveredPreset >= 0) controls.preset = controls.hoveredPreset;
     }
-    if (drag && (s.activeControl == HudControls::Time || s.activeControl == HudControls::Weather)) {
-        float& value = s.activeControl == HudControls::Time ? controls.dayPhase : controls.weather;
+    if (drag && s.activeControl >= HudControls::Time && s.activeControl <= HudControls::Season) {
+        float& value = controls.Slider(s.activeControl);
         value = layout.ValueAt(x);
     } else if (drag && s.drag) {
         const float sensitivity = .003f / s.contentScale;
@@ -363,7 +363,9 @@ float ramp(float start, float end, float value) {
 }
 
 struct WeatherLighting {
-    Vec3 weights, angles, direction, direct, sunDirection, stormTint;
+    Vec3 weights, angles, direction, direct, sunDirection, moonDirection, stormTint;
+    Vec3 seasons; // spring, autumn, winter. Summer is the reference material.
+    float snowfall, leafLoss, leafFall, bloomPhase;
     float cloud, rain, wet, wind, fireTarget, dusk, duskAngle, sunsetPitch;
 };
 
@@ -375,9 +377,20 @@ WeatherLighting sceneWeather(const HudControls& state, const SkyTextures& sky) {
     lighting.dusk = sky.hasDusk ? ramp(.49f, .72f, state.dayPhase) : 0.f;
     lighting.cloud = ramp(.03f, .50f, state.weather);
     lighting.rain = ramp(.57f, .96f, state.weather);
-    lighting.wet = ramp(.58f, .91f, state.weather);
+    float autumn = ramp(1.f/3.f, 2.f/3.f, state.season);
+    float winter = ramp(2.f/3.f, 1.f, state.season);
+    lighting.seasons = {1.f - ramp(0.f, 1.f/3.f, state.season), autumn - winter, winter};
+    // The slider determines how many leaves remain. The animation clock
+    // only moves falling leaves, so backtracking restores the same branches.
+    lighting.leafLoss = ramp(.54f, .89f, state.season);
+    lighting.leafFall = ramp(.50f, .65f, state.season) * (1.f - ramp(.69f, .88f, state.season));
+    // One spring-to-summer interval, plus a short tail for petals underfoot.
+    lighting.bloomPhase = std::min(1.22f, 3.f * state.season);
+    float frozen = state.SnowFraction();
+    lighting.snowfall = lighting.rain * frozen;
+    lighting.wet = ramp(.58f, .91f, state.weather) * (1.f - frozen);
     lighting.wind = 1.f + 4.5f * ramp(.30f, .62f, state.weather) - 1.4f * lighting.rain;
-    lighting.fireTarget = 1.f - ramp(.68f, .89f, state.weather);
+    lighting.fireTarget = 1.f - ramp(.68f, .89f, state.weather) * (1.f - .71f * frozen);
     constexpr float pi = 3.141592654f;
     const float headings[] = {-2.51f, 1.45f, 1.21f};
     const Vec3 colors[] = {{4.32f, 3.94f, 3.35f}, {2.75f, 1.55f, .62f}, {.20f, .239f, .305f}};
@@ -402,13 +415,16 @@ WeatherLighting sceneWeather(const HudControls& state, const SkyTextures& sky) {
     // Switch the single shadow map between the sun and moon in the interval
     // with no direct light. The photographed afterglow still fills the scene.
     float moonAltitude = std::clamp(sky.elevation[2], .05f, pi * .49f);
-    Vec3 moonDirection{cosf(headings[2]) * cosf(moonAltitude), sinf(moonAltitude),
-                       sinf(headings[2]) * cosf(moonAltitude)};
+    lighting.moonDirection = {cosf(headings[2]) * cosf(moonAltitude), sinf(moonAltitude),
+                              sinf(headings[2]) * cosf(moonAltitude)};
     float sunStrength = ramp(-.008f, .072f, sunAltitude);
-    float moonStrength = ramp(.74f, 1.f, state.dayPhase);
-    lighting.direction = sunStrength > 0.f ? lighting.sunDirection : moonDirection;
+    float moonStrength = .68f * ramp(.74f, 1.f, state.dayPhase);
+    lighting.direction = sunStrength > 0.f ? lighting.sunDirection : lighting.moonDirection;
     lighting.direct = ((colors[0] * (1.f - sunset) + colors[1] * sunset) * sunStrength + colors[2] * moonStrength) *
                       (1.f - .94f * lighting.cloud) * (1.f - .68f * lighting.rain);
+    lighting.direct.x *= 1.f + .07f * lighting.seasons.y - .10f * winter;
+    lighting.direct.y *= 1.f - .045f * lighting.seasons.y - .065f * winter;
+    lighting.direct.z *= 1.f - .17f * lighting.seasons.y;
     return lighting;
 }
 
@@ -921,9 +937,9 @@ std::vector<MeshBatch> groupMeadow(std::vector<std::uint32_t>& triangles, const 
 
 std::vector<MeshBatch> forestBounds(const std::vector<std::uint32_t>& indices, size_t first,
                                    const std::vector<Vertex>& vertices, const std::vector<float>& ids,
-                                   const std::vector<std::array<float, 4>>& anchors) {
+                                   const std::vector<TreeWindRange>& trees) {
     std::vector<MeshBatch> batches;
-    batches.reserve(anchors.size());
+    batches.reserve(trees.size());
     while (first < indices.size()) {
         size_t end = first;
         size_t tree = size_t(ids[indices[first]]);
@@ -937,7 +953,13 @@ std::vector<MeshBatch> forestBounds(const std::vector<std::uint32_t>& indices, s
             end += 3;
         } while (end < indices.size() && size_t(ids[indices[end]]) == tree);
         // Bound trunk tilt, branch sway, leaf flutter and the extra bough motion in land.vert.
-        float windMargin = .25f * anchors[tree][3] + .06f;
+        const auto& stand = trees[tree-1]; // GPU index 0 is reserved for non-tree geometry.
+        float windMargin = .25f * stand.height + .06f;
+        if (stand.driftingLeaves) {
+            // Include the downwind flight even when its source is outside the view.
+            lo = lo - Vec3{1.5f,.5f,2.8f};
+            hi = hi + Vec3{9.f,0.f,6.5f};
+        }
         batches.push_back({int(first), int(end - first), (lo + hi) * .5f,
                            (hi - lo) * .5f + Vec3{windMargin, windMargin, windMargin}});
         first = end;
@@ -1125,6 +1147,8 @@ void run(GLFWwindow* window, State& state, const fs::path& base, const std::stri
     graphics(fire,      "screen.vert", "fire.frag");
     graphics(sparks,    "sparks.vert", "sparks.frag");
     graphics(rain,      "rain.vert", "rain.frag");
+    Shader snow;
+    graphics(snow,      "snow.vert", "snow.frag");
     graphics(rainSurface, "land.vert", "rain_surface.frag");
     graphics(rainSplash, "rain_splash.vert", "rain_splash.frag");
     graphics(puddle,    "puddle.vert", "puddle.frag");
@@ -1279,7 +1303,7 @@ void run(GLFWwindow* window, State& state, const fs::path& base, const std::stri
     glBindBuffer(GL_ARRAY_BUFFER, buffer);
     size_t meadowStart = 0, meadowEnd = 0;
     std::vector<MeshBatch> meadowBatches, forestBatches;
-    int total = 0, cachedDirectionalCount = 0;
+    int total = 0, withoutBlossoms = 0, cachedDirectionalCount = 0;
     {
         std::vector<TreeWindRange> trees;
         auto vertices = makeLandscape(meadowStart, meadowEnd, texRock ? scannedRockMesh : fs::path{},
@@ -1315,8 +1339,14 @@ void run(GLFWwindow* window, State& state, const fs::path& base, const std::stri
             return !movingTree[size_t(ids[index])];
         });
         cachedDirectionalCount = int(moving - triangles.begin());
+        // All flowering trees are in the moving near stand. Keep whole flower
+        // triangles at the end so the other seasons skip their vertex work.
+        auto blossoms = std::stable_partition(moving, triangles.end(), [&](std::uint32_t index) {
+            return vertices[index].material != blossomMaterial;
+        });
+        withoutBlossoms = int(blossoms - triangles.begin());
         total = int(triangles.size());
-        forestBatches = forestBounds(triangles, meadowEnd, vertices, ids, anchors);
+        forestBatches = forestBounds(triangles, meadowEnd, vertices, ids, trees);
         glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(vertices.size() * sizeof(Vertex)), vertices.data(), GL_STATIC_DRAW);
         glBindBuffer(elementArrayBuffer, triangleIndices);
         glBufferData(elementArrayBuffer, GLsizeiptr(triangles.size() * sizeof(triangles[0])), triangles.data(), GL_STATIC_DRAW);
@@ -1337,16 +1367,31 @@ void run(GLFWwindow* window, State& state, const fs::path& base, const std::stri
     }
     // Alpha-tested boughs and grass cast shadows as well as the hearth geometry.
     bindTexture(3, imageArray, texBranch);
-    GLuint shadows = shadowCube(shadow, mesh, total, state.time);
-    GLuint rainSurfaceMap = captureRainSurface(rainSurface, mesh, total);
+    shadow.Use();
+    shadow.SetFloat("leafLoss", environment.leafLoss);
+    shadow.SetFloat("bloomPhase", environment.bloomPhase);
+    auto activeCount = [&] { return environment.bloomPhase < .94f ? total : withoutBlossoms; };
+    GLuint shadows = shadowCube(shadow, mesh, activeCount(), state.time);
+    GLuint rainSurfaceMap = captureRainSurface(rainSurface, mesh, withoutBlossoms);
     rainSurface.Destroy();
+    // The leaf vertex shader uses the same ground and rock heights as rain.
+    bindTexture(16, GL_TEXTURE_2D, rainSurfaceMap);
+    terrain.Use();
+    terrain.SetFloat("surfaceExtent", rainSurfaceExtent);
     GLuint rainImpactMap = texture(7, GL_TEXTURE_2D);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, rainImpactSize, rainImpactSize, 0, GL_RGBA, GL_FLOAT, nullptr);
     sampling(GL_TEXTURE_2D, GL_NEAREST, GL_NEAREST, GL_CLAMP_TO_EDGE);
     Vec3 shadowDirection = environment.direction;
     DirectionalShadows directional;
     directional.init();
-    directional.render(shadow, mesh, cachedDirectionalCount, total, shadowDirection, state.time, environment.wind, true);
+    float shadowWinter = environment.seasons.z;
+    float shadowLeafLoss = environment.leafLoss, shadowLeafFall = environment.leafFall;
+    float shadowBloom = environment.bloomPhase;
+    shadow.Use();
+    shadow.SetFloat("surfaceExtent", rainSurfaceExtent);
+    shadow.SetFloat("leafFall", environment.leafFall);
+    shadow.SetFloat("winter", shadowWinter);
+    directional.render(shadow, mesh, cachedDirectionalCount, activeCount(), shadowDirection, state.time, environment.wind, true);
     double lastShadowUpdate = glfwGetTime();
     double lastDirectionUpdate = lastShadowUpdate;
     float shadowTime = state.time, shadowWind = environment.wind;
@@ -1412,15 +1457,31 @@ void run(GLFWwindow* window, State& state, const fs::path& base, const std::stri
         bool changedDirection = now - lastDirectionUpdate >= .075 && Dot(shadowDirection, moon) < .99991f;
         float shadowInterval = environment.wind > 2.f ? 1.f / 32.f : 1.f / 22.f;
         bool visibleKey = environment.direct.x + environment.direct.y + environment.direct.z > .012f;
-        bool movedCasters = visibleKey && (shadowTime != state.time || shadowWind != environment.wind);
-        if (now - lastShadowUpdate >= shadowInterval && (changedDirection || movedCasters)) {
+        bool movedCasters = visibleKey && (shadowTime != state.time || shadowWind != environment.wind ||
+                                           shadowLeafFall != environment.leafFall);
+        bool changedSeason = (shadowWinter != environment.seasons.z || shadowLeafLoss != environment.leafLoss ||
+                              shadowBloom != environment.bloomPhase)
+                             && now - lastDirectionUpdate >= .075;
+        if (now - lastShadowUpdate >= shadowInterval && (changedDirection || movedCasters || changedSeason)) {
             if (changedDirection) {
                 shadowDirection = moon;
                 lastDirectionUpdate = now;
             }
             bindTexture(3, imageArray, texBranch);
-            directional.render(shadow, mesh, cachedDirectionalCount, total,
-                               shadowDirection, state.time, environment.wind, changedDirection);
+            shadow.Use();
+            shadowLeafFall = environment.leafFall;
+            shadow.SetFloat("leafFall", shadowLeafFall);
+            if (changedSeason) {
+                shadowWinter = environment.seasons.z;
+                shadowLeafLoss = environment.leafLoss;
+                shadowBloom = environment.bloomPhase;
+                lastDirectionUpdate = now;
+                shadow.SetFloat("winter", shadowWinter);
+                shadow.SetFloat("leafLoss", shadowLeafLoss);
+                shadow.SetFloat("bloomPhase", shadowBloom);
+            }
+            directional.render(shadow, mesh, cachedDirectionalCount, activeCount(),
+                               shadowDirection, state.time, environment.wind, changedDirection || changedSeason);
             lastShadowUpdate = now;
             shadowTime = state.time;
             shadowWind = environment.wind;
@@ -1430,7 +1491,8 @@ void run(GLFWwindow* window, State& state, const fs::path& base, const std::stri
         glEnable(GL_DEPTH_TEST);
         float waterFill = ramp(.26f, .94f, environment.wet);
         float waterLevel = rainWaterLevel - .074f * (1.f - waterFill);
-        bool raining = environment.rain > .005f;
+        float rainAmount = environment.rain - environment.snowfall;
+        bool raining = rainAmount > .005f;
         float impactX = floorf(state.cam.eye.x * rainImpactGrid) - rainImpactSize / 2;
         float impactZ = floorf(state.cam.eye.z * rainImpactGrid) - rainImpactSize / 2;
         if (raining) {
@@ -1439,7 +1501,7 @@ void run(GLFWwindow* window, State& state, const fs::path& base, const std::stri
             glBindImageTexture(0, rainImpactMap, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA32F);
             rainImpactUpdate.SetVec2("impactOrigin", impactX, impactZ);
             rainImpactUpdate.SetFloat("clockTime", state.time);
-            rainImpactUpdate.SetFloat("rain", environment.rain);
+            rainImpactUpdate.SetFloat("rain", rainAmount);
             rainImpactUpdate.SetFloat("waterLevel", waterLevel);
             rainImpactUpdate.SetInt("waterPresent", waterFill > .001f);
             glDispatchCompute(rainImpactSize / 8, rainImpactSize / 8, 1);
@@ -1473,6 +1535,11 @@ void run(GLFWwindow* window, State& state, const fs::path& base, const std::stri
             terrain.SetFloat("windStrength", environment.wind);
             terrain.SetFloat("hearthGlow", state.fireActivity);
             terrain.SetFloat("surfaceWetness", environment.wet);
+            terrain.SetVec3("seasons", environment.seasons);
+            terrain.SetFloat("winter", environment.seasons.z);
+            terrain.SetFloat("leafLoss", environment.leafLoss);
+            terrain.SetFloat("leafFall", environment.leafFall);
+            terrain.SetFloat("bloomPhase", environment.bloomPhase);
             auto drawRange = [](size_t first, int count) {
                 glDrawElements(GL_TRIANGLES, count, GL_UNSIGNED_INT,
                                reinterpret_cast<const void*>(first * sizeof(std::uint32_t)));
@@ -1487,6 +1554,7 @@ void run(GLFWwindow* window, State& state, const fs::path& base, const std::stri
             // Keep the original index order and combine adjacent visible ranges into one draw.
             int first = int(meadowEnd), end = first;
             for (const auto& batch : forestBatches) {
+                if (batch.first >= activeCount()) break;
                 if (!batch.visible(view.eye, sides)) continue;
                 if (batch.first != end) {
                     if (end != first) drawRange(first, end - first);
@@ -1501,7 +1569,7 @@ void run(GLFWwindow* window, State& state, const fs::path& base, const std::stri
             glDepthFunc(GL_LEQUAL);
             glDepthMask(GL_FALSE);
             bindTexture(3, imageArray, skyMaps.id);
-            cameraUniforms(sky, state, w, h, moon, reflection, waterLevel);
+            cameraUniforms(sky, state, w, h, environment.moonDirection, reflection, waterLevel);
             sky.SetVec2("resolution", float(viewportW), float(viewportH));
             skyUniforms(sky, environment);
             glDrawArrays(GL_TRIANGLES, 0, 3);
@@ -1593,7 +1661,7 @@ void run(GLFWwindow* window, State& state, const fs::path& base, const std::stri
             bindTexture(7, GL_TEXTURE_2D, rainImpactMap);
             bindTexture(10, GL_TEXTURE_2D, targets.depth);
             cameraUniforms(puddle, state, w, h, moon);
-            puddle.SetFloat("rain", environment.rain);
+            puddle.SetFloat("rain", rainAmount);
             puddle.SetVec2("impactOrigin", impactX, impactZ);
             for (const auto& basin : rainBasins) {
                 puddle.SetVec3("basinCenter", basin.x, waterLevel, basin.z);
@@ -1699,15 +1767,28 @@ void run(GLFWwindow* window, State& state, const fs::path& base, const std::stri
             bindTexture(15, GL_TEXTURE_2D, fluid.GetFireLights());
             cameraUniforms(rain, state, w, h, moon);
             skyUniforms(rain, environment);
-            rain.SetFloat("rainAmount", environment.rain);
+            rain.SetFloat("rainAmount", rainAmount);
             rain.SetFloat("windStrength", environment.wind);
             rain.SetFloat("rainDrift", rainDrift);
             rain.SetVec3("directLight", environment.direct);
-            glDrawArraysInstanced(GL_TRIANGLES, 0, 6, int(3600 + 5600 * environment.rain));
+            glDrawArraysInstanced(GL_TRIANGLES, 0, 6, int(3600 + 5600 * rainAmount));
             bindTexture(7, GL_TEXTURE_2D, rainImpactMap);
             cameraUniforms(rainSplash, state, w, h, moon);
             rainSplash.SetVec3("stormTint", environment.stormTint);
             glDrawArraysInstanced(GL_TRIANGLES, 0, 12, rainImpactSize * rainImpactSize);
+            glDisable(GL_BLEND);
+        }
+
+        if (environment.snowfall > .005f) {
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            bindTexture(10, GL_TEXTURE_2D, targets.depth);
+            bindTexture(15, GL_TEXTURE_2D, fluid.GetFireLights());
+            cameraUniforms(snow, state, w, h, moon);
+            snow.SetFloat("snowfall", environment.snowfall);
+            snow.SetFloat("drift", rainDrift);
+            snow.SetVec3("skyTint", environment.stormTint);
+            glDrawArraysInstanced(GL_TRIANGLES, 0, 6, 12500);
             glDisable(GL_BLEND);
         }
 
@@ -1807,7 +1888,7 @@ int main(int argc, char** argv) {
         else if (arg == "--procedural-fire") proceduralFire = true;
         else if (arg == "--night") state.controls.dayPhase = 1.f;
         else if (arg == "--capture-ui") captureHud = true;
-        else if ((arg == "--time" || arg == "--weather") && i + 1 < argc) {
+        else if ((arg == "--time" || arg == "--weather" || arg == "--season") && i + 1 < argc) {
             char* end = nullptr;
             const char* text = argv[++i];
             float value = std::strtof(text, &end);
@@ -1815,9 +1896,10 @@ int main(int argc, char** argv) {
                 std::cerr << arg << " expects a number from 0 to 1\n";
                 return 2;
             }
-            (arg == "--time" ? state.controls.dayPhase : state.controls.weather) = value;
+            state.controls.Slider(arg == "--time" ? HudControls::Time :
+                                  arg == "--weather" ? HudControls::Weather : HudControls::Season) = value;
         } else {
-            std::cerr << "CampfireMeadow [--time 0..1] [--weather 0..1] [--capture output.png] [--capture-ui]"
+            std::cerr << "CampfireMeadow [--time 0..1] [--weather 0..1] [--season 0..1] [--capture output.png] [--capture-ui]"
                          " [--side | --close] [--benchmark] [--procedural-fire] [--night]\n";
             return 2;
         }
@@ -1829,6 +1911,8 @@ int main(int argc, char** argv) {
     glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
     const bool interactive = output.empty() && !bench;
     glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
+    // A title bar can shrink the hidden 1440p capture on a 1440p desktop.
+    if (!interactive) glfwWindowHint(GLFW_DECORATED, GLFW_FALSE);
     glfwWindowHint(GLFW_SCALE_TO_MONITOR, interactive ? GLFW_TRUE : GLFW_FALSE);
     GLFWwindow* w = glfwCreateWindow(output.empty() ? defaultWindowWidth : 2560,
                                      output.empty() ? defaultWindowHeight : 1440, "Campfire Meadow", nullptr, nullptr);

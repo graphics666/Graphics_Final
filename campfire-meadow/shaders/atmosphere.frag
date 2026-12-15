@@ -123,7 +123,9 @@ void main() {
         float basin = smoothstep(5.0, 41.0, length(p.xz));
         float mistTop = mix(3.3, 7.2, clouds);
         float mist = exp(-height / mistTop) * basin * (.21 + 1.15 * clouds * clouds);
-        float haze = mix(.00245, .00173, day) * exp(-height / 57.0);
+        // Clear air above the valley floor keeps distant rock faces legible.
+        float haze = mix(.00245, .00173, day) * exp(-height / 57.0)
+                   * (1.0 - .38 * clearDay * smoothstep(4.0,24.0,height));
         float wetAir = .00360 * skyWeather.y * exp(-height / 25.0);
         float sigma = haze + wetAir + mist * (.0023 + .0062 * skyWeather.y + .0026 * goldenHour);
         float stepT = exp(-sigma * (next - prev));

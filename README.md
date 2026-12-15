@@ -2,7 +2,7 @@
 
 两个基于 OpenGL 4.3 的实时渲染项目。
 
-- [篝火山谷](campfire-meadow/README.md)是主场景。用两个独立滑杆改变时间和天气，观察夕阳、风动植被、雨水与篝火的变化。
+- [篝火山谷](campfire-meadow/README.md)是主场景。独立调节时间、天气和季节，观察草甸、山间雪线、雨雪与篝火的变化。
 - [体积云光照实验](volumetric-clouds/README.md)可以单独运行，用于观察云体散射和自阴影。篝火项目也从这个目录读取共享的 OpenGL 代码和 GLFW 源码。
 
 ![篝火山谷的夕阳效果](campfire-meadow/previews/showcase.jpg)

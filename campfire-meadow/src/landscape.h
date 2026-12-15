@@ -4,6 +4,9 @@
 #include <filesystem>
 #include <vector>
 
+// Seasonal flower geometry is grouped separately in the landscape index buffer.
+inline constexpr int blossomMaterial = 35;
+
 struct Vertex {
     Vec3 position, normal;
     float u, v, material, variation;
@@ -13,6 +16,7 @@ struct TreeWindRange {
     size_t first, end;
     Vec3 root;
     float height;
+    bool driftingLeaves = false;
 };
 
 struct HearthLog {
