@@ -1,6 +1,6 @@
 # 篝火山谷
 
-[浏览 24 张 4K 实机截图](previews/README.md)　·　[操作](#操作)　·　[构建与截图](#构建与截图)　·　[技术架构](../README.md#技术架构)　·　[渲染](#渲染)
+[浏览 28 张 4K 实机截图](previews/README.md)　·　[林下近景](previews/README.md#林下近景)　·　[操作](#操作)　·　[构建与截图](#构建与截图)　·　[技术架构](../README.md#技术架构)　·　[渲染](#渲染)
 
 [![同一机位的四季，左上为春，右上为夏，左下为秋，右下为冬](previews/seasons.jpg)](previews/README.md)
 
@@ -20,13 +20,15 @@
 
 把季节拖到「秋」并停一会儿，林缘的树叶会随风翻转落下。继续往冬天拖，树冠逐渐变稀，露出枝干。远处的常绿林和近处的小冷杉会保留针叶。把天气拖到最右端，入冬时雨会逐渐转为雨夹雪和雪。积雪覆盖量由季节决定，晴天也能看到雪景。
 
-### 四种值得近看的组合
+### 从树下到火堆
 
 点击图片查看 4K 原图。[完整画廊](previews/README.md)列出了全部机位说明和环境参数。
 
-| 春末 · 树下落花 | 夏季 · 日落余晖 |
+| 春末 · 花瓣落在树根旁 | 秋季 · 同一棵树下的落叶 |
 | :---: | :---: |
-| [![树下的落花和新叶](previews/thumbs/petals.webp)](previews/4k/petals.webp) | [![暮色中的炭火近景](previews/thumbs/close-fire.webp)](previews/4k/close-fire.webp) |
+| [![粉白花瓣散落在树根和草丛之间](previews/thumbs/roots-spring.webp)](previews/4k/roots-spring.webp) | [![同一机位下的枯草、落叶和苔藓](previews/thumbs/roots-autumn.webp)](previews/4k/roots-autumn.webp) |
+| **夏季 · 林缘松根** | **夏季 · 日落余晖** |
+| [![林缘松树的根系沿坡面伸入土中](previews/thumbs/roots-summer.webp)](previews/4k/roots-summer.webp) | [![暮色中的炭火近景](previews/thumbs/close-fire.webp)](previews/4k/close-fire.webp) |
 | **秋季 · 雨中倒影** | **冬季 · 暮雪与火光** |
 | [![从水洼旁看雨中的秋林和篝火](previews/thumbs/reflections.webp)](previews/4k/reflections.webp) | [![雪花从火堆与远山之间飘过](previews/thumbs/flurries.webp)](previews/4k/flurries.webp) |
 

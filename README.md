@@ -2,7 +2,7 @@
 
 [![秋天的山谷，阳光从山口照进营地，红叶和篝火映在一起](campfire-meadow/previews/showcase.jpg)](campfire-meadow/previews/showcase.jpg)
 
-**[浏览 24 张 4K 实机截图](campfire-meadow/previews/README.md)**　·　[操作与渲染说明](campfire-meadow/README.md)　·　[技术架构](#技术架构)　·　[本地构建](#本地构建)　·　[Windows 构建与下载](https://github.com/graphics666/Graphics_Final/actions/workflows/windows.yml)
+**[浏览 28 张 4K 实机截图](campfire-meadow/previews/README.md)**　·　[操作与渲染说明](campfire-meadow/README.md)　·　[技术架构](#技术架构)　·　[本地构建](#本地构建)　·　[Windows 构建与下载](https://github.com/graphics666/Graphics_Final/actions/workflows/windows.yml)
 
 篝火山谷是一个用 C++ 和 OpenGL 4.3 实时渲染的山地营地。右上角的三个滑杆分别控制**时间、天气、季节**。可以停在两个刻度之间，也可以按空格暂停动画，单独改变其中一项，观察光影、植被和地表的变化。
 
@@ -17,7 +17,13 @@
 | [![秋天，草坡和树冠转为金色](campfire-meadow/previews/thumbs/autumn.webp)](campfire-meadow/previews/4k/autumn.webp) <br> **秋 · 草坡金黄** | [![斜阳照亮树冠和空中飘落的叶片](campfire-meadow/previews/thumbs/autumn-tree.webp)](campfire-meadow/previews/4k/autumn-tree.webp) <br> **斜阳 · 林间落叶** |
 | [![冬天，山谷积雪和火堆边的融雪区](campfire-meadow/previews/thumbs/winter.webp)](campfire-meadow/previews/4k/winter.webp) <br> **冬 · 雪后放晴** | [![满月下的雪地和篝火](campfire-meadow/previews/thumbs/moon.webp)](campfire-meadow/previews/4k/moon.webp) <br> **月夜 · 雪地火光** |
 
-[完整画廊](campfire-meadow/previews/README.md)标出了每张图的机位和三个滑杆的数值，还可以看到树下落花、雨中熄火、秋冬交替的雨夹雪和暮色里的飞雪。
+### 林缘的同一棵松树
+
+| 夏季 · 树根沿地面分叉 | 冬季 · 积雪盖住细根 |
+| :---: | :---: |
+| [![松树基部向外展开，粗根分叉后没入泥土](campfire-meadow/previews/thumbs/roots-summer.webp)](campfire-meadow/previews/4k/roots-summer.webp) | [![相同机位的雪地，树干旁仍露出几段粗根](campfire-meadow/previews/thumbs/roots-winter.webp)](campfire-meadow/previews/4k/roots-winter.webp) |
+
+[林下近景](campfire-meadow/previews/README.md#林下近景)还记录了营地左侧花树下的春末落花与秋日落叶。[完整画廊](campfire-meadow/previews/README.md)列出了每张图的机位和三个滑杆的数值。
 
 ## 快速上手
 
@@ -38,7 +44,8 @@
 [场景构建器](campfire-meadow/src/landscape.cpp)将程序生成的几何体与导入的模型组合成三角网格。[主程序](campfire-meadow/src/main.cpp)按批次组织顶点和索引，上传到 GPU，并用着色器存储缓冲区（SSBO）保存每棵树的根部位置与高度。
 
 - **山脉与地表**　[地形脚本](campfire-meadow/tools/bake_teton.py)将大提顿山脉的 USGS 高程与 USDA 真彩色、近红外航拍影像对齐。高程决定山体轮廓，航拍数据帮助区分裸岩、植被与残雪。着色器再根据坡度、海拔和季节调整积雪。
-- **树木与花朵**　程序沿阔叶树的枝干生成一圈圈逐渐收细的截面，用三角形连接相邻两圈。树根向外隆起、分叉并顺坡埋入土中。三棵花树的每朵花有五片弯曲的花瓣，片元着色器补出花脉与花蕊。成年冷杉结合立体主枝和带透明通道的枝叶贴片，远景森林使用简化几何。
+- **树干与根系**　程序把树干底部的截面与根系网格接在一起，沿地形三角面铺开粗根和分叉。根系覆盖整个可行走区域，并向四周延伸 6 米。更远的松树用两圈顶点表现树干基部的起伏。地形和植被共用根系分布数据，控制泥土隆起、草叶避让和根旁的积雪厚度。
+- **枝叶与花朵**　程序沿阔叶树的枝干生成一圈圈逐渐收细的截面，用三角形连接相邻两圈。三棵花树的每朵花有五片弯曲的花瓣，片元着色器补出花脉与花蕊。成年冷杉结合立体主枝和带透明通道的枝叶贴片，远景森林使用简化几何。
 - **岩石与营地**　石圈和苔岩使用扫描模型，木柴、草叶和野花由程序生成。岩石的基色、法线、粗糙度和环境遮蔽贴图分别描述颜色、表面起伏、反光和缝隙明暗。
 
 ### 一帧如何渲染
