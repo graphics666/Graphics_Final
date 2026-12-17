@@ -295,12 +295,13 @@ void main() {
     float spring = seasons.x, autumn = seasons.y, winterCover = seasons.z;
 
     if (material == 0) {
-        float bank = radius < 37. ? texcoord.x : 0.;
-        float contact = radius < 37. ? tint : 0.;
+        // Positive channels describe the root bed, negative ones the mountain survey.
+        float bank = max(0., texcoord.x);
+        float contact = max(0., tint);
         woodland = bank;
-        float shelter = radius < 37. ? .14*bank + .48*contact : min(.72, 1.85*texcoord.x);
+        float shelter = .14*bank + .48*contact + clamp(-1.85*texcoord.x, 0., .72);
         ao *= (1.0 - shelter) * (1.0 - .52 * texcoord.y);
-        float mountain = smoothstep(38.0, 56.0, radius);
+        float mountain = smoothstep(38.0, 56.0, radius) * (1.0 - smoothstep(.0, .6, bank));
         float tundra = (1.0 - smoothstep(20.0, 40.0, p.y)) * smoothstep(.39, .89, geometricNormal.y);
         vec3 meadowCol = vec3(0.0);
         float damp = 0.0;
@@ -399,7 +400,7 @@ void main() {
             vec3 rock = mix(cliffAlbedo(q, weights), cliffAlbedo(q2, weights), .45);
             float strata = texture(cliffMaterials, vec3(p.xz * .044 + vec2(.12, .38), 0.0)).g;
             float microRidge = texture(noiseAtlas, p * .045).g;
-            float survey = mappedMountain ? smoothstep(.07, .96, tint) : 0.0;
+            float survey = mappedMountain ? smoothstep(.07, .96, -tint) : 0.0;
             vec4 surface = vec4(0.0);
             if (survey > 0.0) surface = texture(cliffMaterials, vec3(.5 + p.xz / mountainMapSpan, 1.0));
             float exposedSlope = 1.0 - smoothstep(.52, .92, geometricNormal.y);
@@ -413,7 +414,7 @@ void main() {
             float cleft = smoothstep(.52, .91, fracture.x + .22 * layers);
             float stone = (1.0 - surface.a) * smoothstep(12.,34.,p.y);
             vec3 face = normalize(mix(rockNormal, geometricNormal, .28 * stone));
-            float shelter = clamp(texcoord.x * 4.5, 0.0, 1.0);
+            float shelter = clamp(-texcoord.x * 4.5, 0.0, 1.0);
             float snowline = 51.0 - 17.0*spring + 2.0*autumn - 48.0*winterCover;
             float snowHeight = p.y + 7.5*shelter + 7.0*(microRidge-.5) + 3.2*layers
                              + 2.6*(fracture.x-.5) - 3.3*geometricNormal.z;
@@ -776,7 +777,7 @@ void main() {
 
     // Project the same bark across the bole and collar, including the
     // scanned trunks, so the join is not visible at the end of the root mesh.
-    if (material == 30 || (trunkHeight < .19 && (material == 3 || material == 20 ||
+    if (material == 30 || (trunkHeight < .19 && (material == 3 || material == 13 || material == 20 ||
                                                   material == 23 || material == 24))) {
         float blend = material == 30 ? 1.0 : 1.0 - smoothstep(.135, .19, trunkHeight);
         vec3 weight = pow(abs(geometricNormal),vec3(3.0));
@@ -832,7 +833,7 @@ void main() {
 
     // Wind-scoured patches and sheltered drifts. The hot stone ring melts
     // the snow locally. Snow on boughs follows needle clusters, not card edges.
-    bool bark = material == 3 || (material >= 19 && material <= 24 && material != 21);
+    bool bark = material == 3 || material == 13 || (material >= 19 && material <= 24 && material != 21);
     if (winterCover > .0 && ((material == 0 && radius < 54.) || needles || meadowPlant || material == 26 ||
                               bark || material == 4 || material == 12 || material >= 28)) {
         float snow = 0.0;
@@ -843,7 +844,7 @@ void main() {
             float fine = texture(noiseAtlas,p * 3.14).g;
             float edge = radius + 1.16*(powder-.5) + .45*(grain-.5) + .21*(fine-.5);
             float melt = smoothstep(1.53, 2.04, edge - .16*hearthGlow) * smoothstep(1.18,1.55,radius);
-            float thaw = radius < 37. ? .13*texcoord.x + .24*tint + .17*texcoord.x*(fine-.5) : 0.;
+            float thaw = woodland * (.13 + .17*(fine-.5)) + .24*max(0., tint);
             float depth = winterCover * 1.18 + drift - .26 - thaw;
             float fill = smoothstep(.38, .92, depth);
             snow = fill * melt * smoothstep(.44,.88,geometricNormal.y) * (1.0-smoothstep(34.,54.,radius));

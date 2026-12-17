@@ -33,6 +33,7 @@ inline constexpr float rainWaterLevel = -.038f;
 extern const std::array<RainBasin, 3> rainBasins;
 
 float groundHeight(float x,float z);
+inline constexpr float walkHalfExtent = 32.f;
 inline constexpr float meadowCoverSpan = 80.f;
 inline constexpr float mountainHalfSpan = 256.f;
 float meadowCover(float x, float z);

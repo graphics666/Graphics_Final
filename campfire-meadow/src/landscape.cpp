@@ -242,7 +242,13 @@ std::vector<FirModel> loadFirs(const std::filesystem::path& path) {
 // controls the soil profile, leaf litter and where plants can take hold.
 // The grid is transient and never needs a GPU texture or a per-frame pass.
 struct RootBed {
-    static constexpr int scale = 40, half = 36*scale, size = half*2+1;
+    // The camera can reach the corners of the square and look past its edge.
+    // Leave space for the longest roots beyond the last detailed trunk.
+    static constexpr float treeLimit = walkHalfExtent + 6.f, halfSpan = treeLimit + 2.f;
+    static constexpr int scale = 40, half = int(halfSpan*scale), size = half*2+1;
+    static bool covers(float x, float z) {
+        return std::max(fabsf(x), fabsf(z)) <= treeLimit;
+    }
     struct Sample { unsigned char bank, contact; };
     std::vector<Sample> cells = std::vector<Sample>(size*size);
 
@@ -330,7 +336,7 @@ struct Builder {
         std::sort(axis.begin(), axis.end());
         // Keep the actual terrain grid under the walkable forest. The analytic
         // ground function can differ from the rendered triangles by centimetres.
-        for (float x : axis) if (fabsf(x) < 40.f) clearingAxis.push_back(x);
+        for (float x : axis) if (fabsf(x) < RootBed::halfSpan + 2.f) clearingAxis.push_back(x);
         for (float z : clearingAxis)
             for (float x : clearingAxis)
                 clearingHeights.push_back(groundHeight(x, z));
@@ -338,7 +344,7 @@ struct Builder {
     }
 
     Vertex raisedSoil(Vertex p) const {
-        if (p.u == 0.f) return p;
+        if (p.u <= 0.f) return p;
         float x = p.position.x, z = p.position.z;
         auto lift = [&](float dx, float dz) {
             return bed.sample(x+dx,z+dz).lift(x+dx,z+dz);
@@ -406,12 +412,12 @@ struct Builder {
             for (float x : columns) {
                 Vec3 n = surfaceNormal(x, z);
                 float survey = mountainBlend(x, z);
-                // In the clearing, the unused survey and ridge channels carry
-                // root contact and the footprint of raised forest soil.
+                // Soil and mountain survey data occupy disjoint patches. Use
+                // the sign to distinguish them even at the forest corners.
                 auto soil = bed.sample(x,z);
                 float ridge = survey > 0.f ? survey * ridgeOcclusion(x, z, n) : 0.f;
                 vertices.push_back(vert({x, groundHeight(x,z), z}, n, Earth,
-                                        survey + soil.contact, ridge + soil.bank, 0.f));
+                                        soil.contact - survey, soil.bank - ridge, 0.f));
             }
         };
         std::vector<Vertex> near, far;
@@ -435,7 +441,7 @@ struct Builder {
                     }
                 } else {
                     for (size_t k = 0; k + 1 < near.size(); ++k) {
-                        if (fabsf(near[k].position.x) < 37.f && fabsf(near[k].position.z) < 37.f) {
+                        if (fabsf(near[k].position.x) < RootBed::halfSpan && fabsf(near[k].position.z) < RootBed::halfSpan) {
                             const Vertex& a = near[k], &b = far[k], &c = near[k+1], &d = far[k+1];
                             int diagonal = soilLevels(b,c);
                             soilTriangle(a,b,c,soilLevels(a,b),diagonal,soilLevels(c,a));
@@ -496,12 +502,17 @@ struct Builder {
     }
 
     // Organic, bark-sculpted curved log/trunk with optional caps
-    void log(Vec3 a, Vec3 b, float radius, float endRadius, int mat, int sides = 14, int segs = 1, float bend = 0.f) {
+    void log(Vec3 a, Vec3 b, float radius, float endRadius, int mat, int sides = 14, int segs = 1,
+             float bend = 0.f, float buriedStem = 0.f) {
         Vec3 axis = Normalize(b - a);
         Vec3 side = Normalize(Cross(axis, fabsf(axis.y) > .9f ? Vec3{1, 0, 0} : Vec3{0, 1, 0}));
         Vec3 up = Cross(axis, side);
         float offset = random(), length = Length(b - a);
         float knotPhase = random(0.f, 6.28f);
+        // Two rings form a fluted base on distant stems. The upper ring
+        // rejoins the original taper, the lower one sits just above grade.
+        const float flare = buriedStem > 0.f ? (buriedStem + 3.f*radius) / length : 0.f;
+        if (flare > 0.f) segs += 2;
         const bool firewood = mat == Firewood;
         if (firewood) {
             float roll = (offset - .5f) * 2.1f;
@@ -517,6 +528,10 @@ struct Builder {
 
         auto barkRadius = [&](float t, float angle) {
             float r = radius + (endRadius - radius) * t;
+            if (flare > 0.f && t < flare) {
+                float f = std::min(1.65f, (flare-t)*length / (3.f*radius));
+                r *= 1.f + (.85f + .62f*cosf(3.f*angle + knotPhase)) * f*f;
+            }
             if (firewood) {
                 r *= 1.f + .075f * sinf(angle * 5.f + t * 4.5f + knotPhase)
                          + .045f * cosf(angle * 9.f - t * 8.f + offset * 12.f)
@@ -553,6 +568,8 @@ struct Builder {
 
         auto ringPoint = [&](int seg, int i, bool split, float& outU, float& outV, Vec3& outNorm) -> Vec3 {
             float t = float(seg) / float(segs);
+            if (flare > 0.f && seg == 1) t = (buriedStem + .52f*radius) / length;
+            if (flare > 0.f && seg >= 2) t = flare + (1.f-flare) * float(seg-2) / (segs-2);
             float u = float(i) / float(sides);
             Vec3 du = surface(t, u + .001f, split) - surface(t, u - .001f, split);
             Vec3 dt = surface(t + .001f, u, split) - surface(t - .001f, u, split);
@@ -1118,15 +1135,14 @@ struct Builder {
             p.y = clearingHeight(p.x,p.z) + soil.lift(p.x,p.z);
             return p;
         };
-        for (const auto& tree : trees) {
-            if (tree.height <= 2.8f || hypotf(tree.root.x,tree.root.z) > 21.f) continue;
-            int clusters = tree.driftingLeaves ? 25 : 14;
+        auto scatter = [&](const TreeWindRange& tree, bool outer) {
+            int clusters = outer ? 5 : tree.driftingLeaves ? 25 : 14;
             for (int i=0; i<clusters; ++i) {
                 float angle = random(0,2*pi);
                 float reach = random(.22f,.91f) * std::clamp(tree.height*.14f,.65f,1.32f);
                 Vec3 center = tree.root+Vec3{cosf(angle),0,sinf(angle)}*reach;
-                bool colony = i < 4 && hypotf(center.x,center.z) < 15.f;
-                int count = int(random(4,13));
+                bool colony = outer ? i == 0 : i < 4 && hypotf(center.x,center.z) < 15.f;
+                int count = outer ? int(random(3,7)) : int(random(4,13));
                 for (int j=0; j<count; ++j) {
                     Vec3 p = center + Vec3{random(-.17f,.17f),0,random(-.17f,.17f)};
                     auto soil = bed.sample(p.x,p.z);
@@ -1177,6 +1193,16 @@ struct Builder {
                     }
                 }
             }
+        };
+        // Scatter the clearing first to preserve its existing layout.
+        for (const auto& tree : trees) {
+            if (tree.height <= 2.8f || hypotf(tree.root.x,tree.root.z) > 21.f) continue;
+            scatter(tree, false);
+        }
+        for (const auto& tree : trees) {
+            if (tree.height <= 4.f || !RootBed::covers(tree.root.x,tree.root.z) ||
+                hypotf(tree.root.x,tree.root.z) <= 21.f) continue;
+            scatter(tree, true);
         }
     }
 
@@ -1476,7 +1502,9 @@ struct Builder {
         foot = center + delta * std::min(1.f, .43f * radius / std::max(Length(delta), .0001f));
         foot.y = clearingHeight(foot.x, foot.z);
         float height = cut - foot.y;
-        bed.stamp(foot, radius*1.46f, .49f + radius*3.8f, 1.f);
+        // A full-size bank would bury the narrow roots of a sapling.
+        float bankStrength = std::min(1.f, radius / .055f);
+        bed.stamp(foot, radius*1.46f, .49f + radius*3.8f, bankStrength);
         float phase = 2.f*pi*cell(int(foot.x*81), int(foot.z*81));
         auto variation = [&](int i) { return cell(int(phase*1071), i); };
         int roots = 4 + int(variation(88)*3.99f);
@@ -1490,7 +1518,8 @@ struct Builder {
         // before the sectors separate. All dimensions scale with the bole.
         const float distance = hypotf(foot.x, foot.z);
         const bool near = distance < 20.f;
-        const int sides = near ? 12 : 6, steps = near ? 16 : 8;
+        const bool branched = (near && radius > .035f) || radius > .10f;
+        const int sides = branched ? 12 : 6, steps = branched ? (near ? 16 : 12) : 8;
         // Coarser terrain cannot follow all the fine peaks of the soil bank.
         const float overlap = distance < 12.f ? .008f : near ? .015f : .024f;
         constexpr int collarRows = 7;
@@ -1506,7 +1535,7 @@ struct Builder {
             float width = (.48f + .225f*variation(41+i))*strength;
             float twist = (variation(52+i)-.5f)*.23f;
             float offset = phase + i*3.7f;
-            bool fork = near && length > 3.45f && width > .43f && (length > 5.f || variation(61+i) < .68f);
+            bool fork = branched && length > 3.45f && width > .43f && (length > 5.f || variation(61+i) < .68f);
             int forkSide = variation(72+i) < .5f ? -1 : 1;
             float forkStart = .01f + .095f*variation(93+i);
             float spreadAngle = .32f + .32f*variation(102+i);
@@ -1582,11 +1611,11 @@ struct Builder {
                 if (j >= collarRows-1) {
                     int lane = sides/2 - int(roundf(2.f*split))*forkSide;
                     bed.trace(at(j-1,lane).position, at(j,lane).position, radius*halfWidth,
-                              .78f*smooth(.88f,.28f,t));
+                              bankStrength*.78f*smooth(.88f,.28f,t));
                     if (split > 0.f) {
                         int side = sides/2 + 4*forkSide;
                         bed.trace(at(j-1,side).position, at(j,side).position, radius*halfWidth*.62f,
-                                  .70f*split*smooth(.69f,.25f,t));
+                                  bankStrength*.70f*split*smooth(.69f,.25f,t));
                     }
                 }
                 for (int k = 0; k <= sides; ++k) {
@@ -1811,7 +1840,9 @@ struct Builder {
 
     void pine(float x, float z, float h, Crown form) {
         size_t first = v.size();
-        Vec3 base{x, clearingHeight(x, z) - .22f, z};
+        const bool rooted = RootBed::covers(x,z);
+        const float burial = rooted ? std::min(.22f, h*.08f) : .22f;
+        Vec3 base{x, clearingHeight(x, z) - burial, z};
         bool spruce = form == Crown::Spruce;
         bool open = form == Crown::Pine;
         const float hue = random(.14f, .88f);
@@ -1822,11 +1853,15 @@ struct Builder {
         Vec3 top = base + Vec3{0.f, h * .99f, 0.f} + lean;
         float thinSide = random(0.f, 2.f * pi);
         float narrow = random(.07f, open ? .37f : .24f);
-        bool close = hypotf(x, z) < 34.f;
-        log(base, top, h * .014f, h * .0017f, Trunk, close ? 18 : 7, close ? 6 : 1, close ? h * .012f : 0.f);
-        if (close && h > 2.8f) {
+        // Keep the crown LOD independent of the footprint. Changing it also
+        // changes the random sequence for every tree that follows.
+        const bool close = hypotf(x, z) < 34.f;
+        int sides = close ? 18 : rooted ? 12 : 7;
+        log(base, top, h * .014f, h * .0017f, Trunk, sides, close ? 6 : 1,
+            close ? h * .012f : 0.f, rooted ? 0.f : burial);
+        if (rooted) {
             Vec3 slope = lean * (1.f / (h * .99f));
-            treeFoot(first, base + Vec3{0,.22f,0} + slope * .22f, base.y + .22f + h*.048f);
+            treeFoot(first, base + Vec3{0,burial,0} + slope * burial, base.y + burial + h*.048f);
         }
 
         int whorls = open ? (h > 5.f ? 16 : 11) : (h > 6.5f ? 22 : (h > 4.2f ? 17 : 13));
@@ -1950,7 +1985,9 @@ struct Builder {
                 Vec3 pos = root + rotate(p.position) * height;
                 v.push_back(vert(pos, rotate(p.normal), part.material, crownLight, p.u, p.v));
             }
-            if (mature && (part.material == 20 || part.material == 23 || part.material == 24))
+            if (part.material == FirBark)
+                treeFoot(partStart, root, root.y + height*.065f);
+            else if (mature && (part.material == 20 || part.material == 23 || part.material == 24))
                 treeFoot(partStart, root, root.y + height*.045f);
         }
         trees.push_back({first, v.size(), root, height});
@@ -2352,8 +2389,8 @@ std::vector<Vertex> makeLandscape(size_t& meadowStart, size_t& meadowEnd, const 
                                   const MountainSurface& surface,
                                   std::vector<TreeWindRange>& trees) {
     Builder b;
-    // Most of the ~8.4 million triangles are emitted before indexing.
-    b.v.reserve(25500000);
+    // Reserve the unindexed terrain and tree triangles before building the scene.
+    b.v.reserve(3 * 8'900'000);
     auto grid = b.terrainGrid();
     b.hearth(loadScannedRocks(scannedRocks));
     b.clearingDebris();
