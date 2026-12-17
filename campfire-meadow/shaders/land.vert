@@ -101,7 +101,7 @@ void main() {
         fallingBlade(p, n, tint, false);
     }
     if (material == 36) fallingBlade(p, n, tint, true);
-    bool anchored = material == 30 && uv.y >= .085;
+    bool anchored = material == 30 && (uv.y >= .085 || tint <= 0.);
     if (treeID > .5 && !anchored && material != 32 && material != 36 && material != 37) {
         vec4 trunk = trees[int(treeID)];
         float h = clamp((position.y - trunk.y) / trunk.w, 0.0, 1.0);
@@ -179,7 +179,7 @@ void main() {
     if (winter > 0.0) {
         if (material == 0) {
             float drift = .082 + .025 * sin(2.13*p.x + p.z) + .018 * sin(3.61*p.z - p.x);
-            if (dot(p.xz,p.xz) < 37.*37.) drift *= 1.-.46*uv.x-.35*tint;
+            drift *= 1.-.46*max(0., uv.x)-.35*max(0., tint);
             p.y += drift * winter * smoothstep(1.4, 2.8, length(p.xz)) * smoothstep(.55,.93,n.y);
         } else if (material == 1 || material == 8) {
             p.y -= winter * (.025 + .112 * uv.y);

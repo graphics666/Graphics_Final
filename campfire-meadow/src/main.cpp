@@ -51,8 +51,8 @@ struct Camera {
             next.x *= 1.48f / r;
             next.z *= 1.48f / r;
         }
-        next.x = std::clamp(next.x, -32.f, 32.f);
-        next.z = std::clamp(next.z, -32.f, 32.f);
+        next.x = std::clamp(next.x, -walkHalfExtent, walkHalfExtent);
+        next.z = std::clamp(next.z, -walkHalfExtent, walkHalfExtent);
         next.y = groundHeight(next.x, next.z) + 1.46f;
         eye = next;
     }
