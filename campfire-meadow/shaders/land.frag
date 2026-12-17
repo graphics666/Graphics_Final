@@ -279,6 +279,8 @@ void main() {
     bool foliage = meadowPlant || material == 2 || material == 14 || material == 18 || material == 21 ||
                    material == 26 || material == 31 || material == 32 || material == 35 || material == 36;
     if (foliage && dot(n, v) < 0.0) n = -n;
+    // Both sides of narrow grass blades admit light from the upper sky.
+    if (material == 1) n.y = abs(n.y);
     float radius = length(p.xz);
 
     vec3 base = vec3(.14);
@@ -289,11 +291,15 @@ void main() {
     float ao = 1.0;
     float coverage = 1.0;
     float daylight = 1.0 - skyWeights.z;
-    float roots = 0.0, groundPorosity = 0.0;
+    float roots = 0.0, groundPorosity = 0.0, woodland = 0.0;
     float spring = seasons.x, autumn = seasons.y, winterCover = seasons.z;
 
     if (material == 0) {
-        ao *= (1.0 - min(.72, 1.85 * texcoord.x)) * (1.0 - .78 * texcoord.y);
+        float bank = radius < 37. ? texcoord.x : 0.;
+        float contact = radius < 37. ? tint : 0.;
+        woodland = bank;
+        float shelter = radius < 37. ? .14*bank + .48*contact : min(.72, 1.85*texcoord.x);
+        ao *= (1.0 - shelter) * (1.0 - .52 * texcoord.y);
         float mountain = smoothstep(38.0, 56.0, radius);
         float tundra = (1.0 - smoothstep(20.0, 40.0, p.y)) * smoothstep(.39, .89, geometricNormal.y);
         vec3 meadowCol = vec3(0.0);
@@ -333,8 +339,24 @@ void main() {
             // Fallen needles replace the sun-loving meadow under dense crowns.
             base = mix(base, floorCol * vec3(.60, .51, .40), texcoord.y * .83);
             base *= 1.0 + autumn * texcoord.y * vec3(.45, .06, -.15);
-            float litter = smoothstep(.012,.22,texcoord.x + .065*(soilVariation-.5));
-            base = mix(base, floorCol * vec3(.34,.26,.19), litter * (1.0-mountain));
+            // Needles and humus bank up in the hollows between woody ridges.
+            vec2 litterUV = mat2(.6,-.8,.8,.6)*p.xz*.73;
+            float litter = 0.;
+            if (bank > .0) {
+                vec3 duff = texture(floorMap,vec3(litterUV,0.)).rgb;
+                float broken = texture(noiseAtlas,p*1.16).g;
+                litter = smoothstep(.10,.75,bank + .43*(broken-.5));
+                vec3 humus = mix(floorCol,duff,.75)*vec3(.44,.33,.255);
+                // Discontinuous moss on the moist, sheltered sides of the roots.
+                float moss = smoothstep(.52,.78, .5*broken + .24*damp + .26*texture(noiseAtlas,p*4.3).g
+                                        + .17*contact - .08*autumn);
+                vec3 cushion = vec3(.079,.105,.024)*(.34+2.7*duff.g);
+                humus = mix(humus,cushion,.84*moss);
+                base = mix(base,humus,litter);
+                float debris = clamp(.42+2.2*duff.r, .6, 1.2);
+                base *= mix(1.,debris,litter) * (1.0 - .54*contact);
+                earthMask = max(earthMask,litter);
+            }
             // Ash spreads between the stones and thins into the surrounding soil.
             float ashEdge = radius + .74 * (soilVariation - .5);
             float scorch = smoothstep(.88, 1.94, ashEdge);
@@ -362,6 +384,11 @@ void main() {
                 vec3 n1 = perturb(n, uv1, detail1 * 2.0 - 1.0, strength);
                 vec3 n2 = perturb(n, uv2, detail2 * 2.0 - 1.0, strength);
                 n = normalize(mix(n1, n2, floorBlend));
+                if (litter > 0.) {
+                    vec3 m = texture(floorNormal,vec3(litterUV,0.)).rgb;
+                    vec3 duffNormal = perturb(geometricNormal,litterUV,m*2.-1.,1.27);
+                    n = normalize(mix(n,duffNormal,.77*litter));
+                }
             }
         }
         if (mountain > 0.0) {
@@ -454,6 +481,17 @@ void main() {
         rough = .68;
         f0 = .025;
         sss = material == 37 ? .055 : .47;
+    } else if (material == 38) {
+        // Old, curled leaves and thin needles retained between the roots.
+        float u = abs(texcoord.x-.5);
+        float rib = 1.-smoothstep(.015,.052+fwidth(u),u);
+        vec3 flecks = texture(floorMap,vec3(p.xz*1.8,0.)).rgb;
+        vec3 leaf = mix(vec3(.044,.019,.006),vec3(.28,.136,.038),tint);
+        base = leaf*(.50 + 1.7*flecks + .18*rib);
+        base *= 1. + autumn*vec3(.32,.085,-.11);
+        ao = .56 + .28*texcoord.y;
+        rough = .89;
+        f0 = .022;
     } else if (material == 28 || material == 31 || material == 32 || material == 33) {
         vec2 leaf = texcoord;
         float margin = abs(leaf.x - .5) * 2.0;
@@ -592,7 +630,7 @@ void main() {
         base = mix(vec3(.092, .063, .041), vec3(.198, .153, .106), tint);
         rough = .91;
     } else if (material == 30) {
-        ao = .40 + .60*tint;
+        ao = mix(.57,1.0,smoothstep(.0,.095,tint));
     } else if (material == 3 || material == 5) {
         vec2 buv = vec2(texcoord.x * 2.4 + tint, texcoord.y * .95);
         vec3 bark = texture(barkMap, buv).rgb;
@@ -738,19 +776,36 @@ void main() {
 
     // Project the same bark across the bole and collar, including the
     // scanned trunks, so the join is not visible at the end of the root mesh.
-    if (material == 30 || (trunkHeight < .115 && (material == 3 || material == 20 ||
+    if (material == 30 || (trunkHeight < .19 && (material == 3 || material == 20 ||
                                                   material == 23 || material == 24))) {
-        float blend = material == 30 ? 1.0 : 1.0 - smoothstep(.055, .115, trunkHeight);
+        float blend = material == 30 ? 1.0 : 1.0 - smoothstep(.135, .19, trunkHeight);
         vec3 weight = pow(abs(geometricNormal),vec3(3.0));
         weight /= max(.001, dot(weight,vec3(1)));
-        vec3 q = p * vec3(2.8,1.65,2.8);
+        vec3 q = p * vec3(1.12,.92,1.12);
         vec3 wood = texture(barkMap,q.zy).rgb * weight.x + texture(barkMap,q.xy).rgb * weight.z
                   + texture(barkMap,q.xz).rgb * weight.y;
         float grain = dot(wood,vec3(.25,.65,.10));
-        float moss = smoothstep(.55,.89, texture(noiseAtlas,p*.76).g + .22*geometricNormal.y);
-        vec3 bark = mix(wood * vec3(.54,.46,.40), vec3(.048,.064,.021)*(.55 + 2.7*grain), .65*moss);
+        woodland = blend;
+        float contact = material == 30 ? 1.-smoothstep(.0,.054,tint) : 0.;
+        float low = material == 30 ? 1.-smoothstep(.02,.23,tint) : 0.;
+        // Fine bark grain turns from vertical to longitudinal down each root.
+        if (material == 30) {
+            float flow = smoothstep(.05,.24,texcoord.y);
+            vec3 fiber = texture(barkMap,texcoord*vec2(1.,.93)).rgb;
+            wood = mix(wood, fiber, .83*flow);
+            grain = dot(wood,vec3(.25,.65,.10));
+        }
+        float patchiness = texture(noiseAtlas,p*.59).g;
+        float speckle = texture(noiseAtlas,p*3.7).g;
+        float moss = smoothstep(.66,.87, .58*patchiness+.42*speckle +
+                               .085*geometricNormal.y - .058*geometricNormal.z + .078*low);
+        vec3 bark = wood * vec3(.59,.515,.45) * (.69 + 1.68*grain);
+        vec3 lichen = mix(vec3(.035,.044,.015),vec3(.121,.151,.052),speckle);
+        bark = mix(bark, lichen*(.48+3.2*grain), .78*moss);
+        bark = mix(bark, vec3(.047,.028,.013)*(.46+2.7*grain), .70*contact);
         base = mix(base, bark, blend);
-        n = normalize(mix(n, heightNormal(geometricNormal, grain, .0045), blend));
+        float relief = grain + moss * (.12*speckle+.065);
+        n = normalize(mix(n, heightNormal(geometricNormal, relief, .006), blend));
         f0 = mix(f0, .028, blend);
         rough = mix(rough, .91, blend);
     }
@@ -788,13 +843,17 @@ void main() {
             float fine = texture(noiseAtlas,p * 3.14).g;
             float edge = radius + 1.16*(powder-.5) + .45*(grain-.5) + .21*(fine-.5);
             float melt = smoothstep(1.53, 2.04, edge - .16*hearthGlow) * smoothstep(1.18,1.55,radius);
-            float depth = winterCover * 1.18 + drift - .26;
+            float thaw = radius < 37. ? .13*texcoord.x + .24*tint + .17*texcoord.x*(fine-.5) : 0.;
+            float depth = winterCover * 1.18 + drift - .26 - thaw;
             float fill = smoothstep(.38, .92, depth);
             snow = fill * melt * smoothstep(.44,.88,geometricNormal.y) * (1.0-smoothstep(34.,54.,radius));
             if (radius < 48.) {
                 vec3 relief = heightNormal(geometricNormal, powder + .16*grain + .028*fine, .061);
                 n = normalize(mix(n, relief, snow*.88));
             }
+        } else if (material == 30) {
+            float ledge = smoothstep(.50,.94,geometricNormal.y+.36*(grain-.5));
+            snow = ledge * smoothstep(.42,.95,winterCover) * (1.-smoothstep(.10,.26,tint));
         } else if (bark) {
             // Narrow streaks of settled snow on the upper sides of bare limbs.
             snow = smoothstep(.36,.89,geometricNormal.y + .23*(grain-.5)) *
@@ -811,6 +870,7 @@ void main() {
         }
         vec3 ice = mix(vec3(.54,.64,.78),vec3(.83,.88,.93), .64*powder+.36*grain);
         base = mix(base, ice, snow);
+        woodland *= 1.-snow;
         sss *= 1.0 - .84*snow;
         rough = mix(rough, .76, snow);
         f0 = mix(f0, .023, snow);
@@ -882,9 +942,12 @@ void main() {
     vec3 skyFill = skyIrradiance(diffuseNormal);
     if (meadowPlant) {
         vec3 horizon = skyIrradiance(normalize(vec3(-n.x, .24, -n.z)));
-        skyFill = max(skyFill, horizon * .42 + vec3(.012, .018, .007));
+        skyFill = max(skyFill, horizon * .47 + vec3(.016, .023, .009));
     }
     vec3 bounce = groundBounce + fireEnergy * .023 * exp(-radius * .65) * max(.12, n.y * .5 + .5);
+    // Diffuse return from the sunlit clearing softens deep shade between
+    // buttresses. It falls away with the daylight and under a wet canopy.
+    bounce += vec3(.105,.083,.057)*woodland*daylight*(1.-.51*skyWeather.y);
     float reflected = environmentReflectance(f0, rough, dot(n, v));
     vec3 reflectedSky = sampleSkyLighting(reflect(-v, n), true, rough);
     vec3 ambient = (base * (skyFill + bounce) * (1.0 - f0) + reflectedSky * reflected) * ao;
