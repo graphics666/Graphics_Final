@@ -899,13 +899,12 @@ struct MeshBatch {
     }
 };
 
-std::vector<MeshBatch> groupMeadow(std::vector<std::uint32_t>& triangles, const std::vector<Vertex>& vertices,
-                                  size_t first, size_t end) {
+void appendTiles(std::vector<MeshBatch>& batches, std::vector<std::uint32_t>& triangles,
+                 const std::vector<Vertex>& vertices, size_t first, size_t end, float tileSize) {
     struct Tile {
         std::vector<std::uint32_t> indices;
         Vec3 lo, hi;
     };
-    constexpr float tileSize = 5.f;
     std::map<std::pair<int, int>, Tile> tiles;
     for (size_t i = first; i < end; i += 3) {
         auto a = vertices[triangles[i]].position;
@@ -921,25 +920,22 @@ std::vector<MeshBatch> groupMeadow(std::vector<std::uint32_t>& triangles, const 
                    std::max({tile.hi.z, a.z, b.z, c.z})};
         tile.indices.insert(tile.indices.end(), triangles.begin() + i, triangles.begin() + i + 3);
     }
-    std::vector<MeshBatch> batches;
-    batches.reserve(tiles.size());
-    // Include the maximum displacement of grass and flowers in land.vert.
-    const Vec3 windMargin{.35f, .07f, .17f};
+    batches.reserve(batches.size() + tiles.size());
+    // Wind, snow accumulation and flattened ground cover in land.vert.
+    const Vec3 margin{.38f, .56f, .19f};
     for (const auto& entry : tiles) {
         const auto& tile = entry.second;
         batches.push_back({int(first), int(tile.indices.size()), (tile.lo + tile.hi) * .5f,
-                           (tile.hi - tile.lo) * .5f + windMargin});
+                           (tile.hi - tile.lo) * .5f + margin});
         std::copy(tile.indices.begin(), tile.indices.end(), triangles.begin() + first);
         first += tile.indices.size();
     }
-    return batches;
 }
 
-std::vector<MeshBatch> forestBounds(const std::vector<std::uint32_t>& indices, size_t first,
-                                   const std::vector<Vertex>& vertices, const std::vector<float>& ids,
-                                   const std::vector<TreeWindRange>& trees) {
-    std::vector<MeshBatch> batches;
-    batches.reserve(trees.size());
+void appendForestBounds(std::vector<MeshBatch>& batches, const std::vector<std::uint32_t>& indices,
+                        size_t first, const std::vector<Vertex>& vertices, const std::vector<float>& ids,
+                        const std::vector<TreeWindRange>& trees) {
+    batches.reserve(batches.size() + trees.size());
     while (first < indices.size()) {
         size_t end = first;
         size_t tree = size_t(ids[indices[first]]);
@@ -964,7 +960,6 @@ std::vector<MeshBatch> forestBounds(const std::vector<std::uint32_t>& indices, s
                            (hi - lo) * .5f + Vec3{windMargin, windMargin, windMargin}});
         first = end;
     }
-    return batches;
 }
 
 // High-resolution 2048x2048 6-face fire shadow cubemap
@@ -1302,7 +1297,7 @@ void run(GLFWwindow* window, State& state, const fs::path& base, const std::stri
     glBindVertexArray(mesh);
     glBindBuffer(GL_ARRAY_BUFFER, buffer);
     size_t meadowStart = 0, meadowEnd = 0;
-    std::vector<MeshBatch> meadowBatches, forestBatches;
+    std::vector<MeshBatch> sceneBatches;
     int total = 0, withoutBlossoms = 0, cachedDirectionalCount = 0;
     {
         std::vector<TreeWindRange> trees;
@@ -1319,22 +1314,33 @@ void run(GLFWwindow* window, State& state, const fs::path& base, const std::stri
         if (!model) throw std::runtime_error("Incomplete firepit mesh");
         // Embed the scanned ring in the soil where its underside narrows.
         for (auto& stone : stones) stone.position.y -= .173f;
-        vertices.insert(vertices.begin() + meadowStart, stones.begin(), stones.end());
-        meadowStart += stones.size();
-        meadowEnd += stones.size();
+        vertices.insert(vertices.end(), stones.begin(), stones.end());
         std::vector<float> ids(vertices.size());
         std::vector<std::array<float, 4>> anchors{{{0.f, 0.f, 0.f, 0.f}}};
         std::vector<unsigned char> movingTree{0};
+        size_t forestEnd = meadowEnd;
         for (const auto& tree : trees) {
-            std::fill(ids.begin() + tree.first + stones.size(), ids.begin() + tree.end + stones.size(),
-                      float(anchors.size()));
+            if (tree.first != forestEnd || tree.end < tree.first || tree.end > vertices.size())
+                throw std::logic_error("Invalid forest mesh range");
+            forestEnd = tree.end;
+            std::fill(ids.begin() + tree.first, ids.begin() + tree.end, float(anchors.size()));
             anchors.push_back({tree.root.x, tree.root.y, tree.root.z, tree.height});
             movingTree.push_back(hypotf(tree.root.x, tree.root.z) < 55.f);
         }
         auto triangles = indexLandscape(vertices, ids);
+        // Soil and litter are generated after the tree roots that shape them.
+        // Draw them with the other static surfaces, before meadow and forest.
+        // Move only indices, keeping the large vertex array and wind IDs intact.
+        size_t staticTail = triangles.size() - forestEnd;
+        std::rotate(triangles.begin(), triangles.begin() + forestEnd, triangles.end());
+        meadowStart += staticTail;
+        meadowEnd += staticTail;
         // Each triangle belongs to one tree or to the non-tree geometry.
         // Retain a single index buffer and partition it at the moving casters.
-        meadowBatches = groupMeadow(triangles, vertices, meadowStart, meadowEnd);
+        // Large terrain tiles avoid processing the whole survey in close views.
+        // Smaller meadow tiles retain fine culling of the many individual blades.
+        appendTiles(sceneBatches, triangles, vertices, 0, meadowStart, 24.f);
+        appendTiles(sceneBatches, triangles, vertices, meadowStart, meadowEnd, 5.f);
         auto moving = std::stable_partition(triangles.begin() + meadowEnd, triangles.end(), [&](std::uint32_t index) {
             return !movingTree[size_t(ids[index])];
         });
@@ -1346,7 +1352,7 @@ void run(GLFWwindow* window, State& state, const fs::path& base, const std::stri
         });
         withoutBlossoms = int(blossoms - triangles.begin());
         total = int(triangles.size());
-        forestBatches = forestBounds(triangles, meadowEnd, vertices, ids, trees);
+        appendForestBounds(sceneBatches, triangles, meadowEnd, vertices, ids, trees);
         glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(vertices.size() * sizeof(Vertex)), vertices.data(), GL_STATIC_DRAW);
         glBindBuffer(elementArrayBuffer, triangleIndices);
         glBufferData(elementArrayBuffer, GLsizeiptr(triangles.size() * sizeof(triangles[0])), triangles.data(), GL_STATIC_DRAW);
@@ -1548,19 +1554,17 @@ void run(GLFWwindow* window, State& state, const fs::path& base, const std::stri
             Vec3 horizontal = view.right * (focal * float(h) / w), vertical = view.up * focal;
             const std::array<Vec3, 4> sides{horizontal - view.front * bounds[0], view.front * bounds[2] - horizontal,
                                             vertical - view.front * bounds[1], view.front * bounds[3] - vertical};
-            drawRange(0, int(meadowStart));
-            for (const auto& batch : meadowBatches)
-                if (batch.visible(view.eye, sides)) drawRange(batch.first, batch.count);
-            // Keep the original index order and combine adjacent visible ranges into one draw.
-            int first = int(meadowEnd), end = first;
-            for (const auto& batch : forestBatches) {
-                if (batch.first >= activeCount()) break;
+            // Combine consecutive visible tiles and trees in one draw.
+            int first = 0, end = 0;
+            const int limit = activeCount();
+            for (const auto& batch : sceneBatches) {
+                if (batch.first >= limit) break;
                 if (!batch.visible(view.eye, sides)) continue;
                 if (batch.first != end) {
                     if (end != first) drawRange(first, end - first);
                     first = batch.first;
                 }
-                end = batch.first + batch.count;
+                end = std::min(limit, batch.first + batch.count);
             }
             if (end != first) drawRange(first, end - first);
         };

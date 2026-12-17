@@ -101,10 +101,13 @@ void main() {
         fallingBlade(p, n, tint, false);
     }
     if (material == 36) fallingBlade(p, n, tint, true);
-    if (treeID > .5 && material != 30 && material != 32 && material != 36 && material != 37) {
+    bool anchored = material == 30 && uv.y >= .085;
+    if (treeID > .5 && !anchored && material != 32 && material != 36 && material != 37) {
         vec4 trunk = trees[int(treeID)];
         float h = clamp((position.y - trunk.y) / trunk.w, 0.0, 1.0);
         trunkHeight = h;
+        // Keep buried wood pinned. The cut rim shares the bole's exact bend.
+        if (material == 30) h *= 1.-smoothstep(0., .085, uv.y);
         // The near stand sheds like alpine larches. Keep the distant conifers
         // and the small fir saplings green behind the exposed branches.
         if (material == 31 || material == 21 ||
@@ -137,7 +140,7 @@ void main() {
         if (material >= 19 && material <= 24) {
             vec2 radial = (position.xz - trunk.xz) / trunk.w;
             float reach = length(radial);
-            float flex = smoothstep(.016, .18, reach);
+            float flex = smoothstep(.016, .18, reach) * smoothstep(.05, .075, h);
             float branchPhase = phase + 5.0 * h + dot(radial, vec2(8.5, -5.4));
             float gust = sin(clockTime * 2.28 - branchPhase)
                        + .25 * sin(clockTime * 4.04 + branchPhase * 1.3);
@@ -176,6 +179,7 @@ void main() {
     if (winter > 0.0) {
         if (material == 0) {
             float drift = .082 + .025 * sin(2.13*p.x + p.z) + .018 * sin(3.61*p.z - p.x);
+            if (dot(p.xz,p.xz) < 37.*37.) drift *= 1.-.46*uv.x-.35*tint;
             p.y += drift * winter * smoothstep(1.4, 2.8, length(p.xz)) * smoothstep(.55,.93,n.y);
         } else if (material == 1 || material == 8) {
             p.y -= winter * (.025 + .112 * uv.y);
