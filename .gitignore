@@ -17,6 +17,10 @@ campfire-meadow/previews/*.mp4
 !campfire-meadow/previews/seasons.jpg
 !campfire-meadow/previews/twilight-lighting-comparison.jpg
 !campfire-meadow/previews/outer-roots-comparison.jpg
+!campfire-meadow/previews/campfire-close-comparison.jpg
+!campfire-meadow/previews/flame-detail-comparison.jpg
+!campfire-meadow/previews/campfire-angles-comparison.jpg
+!campfire-meadow/previews/winter-shadow-comparison.jpg
 volumetric-clouds/build/
 volumetric-clouds/previews/*.png
 volumetric-clouds/previews/*.jpg
