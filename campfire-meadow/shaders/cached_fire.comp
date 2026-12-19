@@ -1,59 +1,260 @@
 #version 430 core
 layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
-layout(binding = 0) uniform sampler3D frameA;
-layout(binding = 1) uniform sampler3D frameB;
+layout(binding = 4) uniform sampler3D frames[4];
 layout(binding = 2) uniform sampler3D curlField;
 layout(r16f, binding = 0) writeonly uniform image3D smokeField;
-layout(rgba16f, binding = 1) writeonly uniform image3D flameField;
+layout(binding = 3) uniform sampler3D fuelField;
+layout(r16f, binding = 1) uniform image3D rawFlame;
+layout(std430, binding = 2) buffer FlameBounds { int bounds[12]; uint energy[9]; };
+shared int wgMin[3], wgMax[3];
+shared uint groupEnergy[9];
 
 uniform vec3 cacheMin, cacheMax, volumeMin, volumeMax;
-uniform float blend, intensity;
-uniform float weatherWind, fireActivity, time;
+uniform float blend;
+uniform vec2 persistence;
+uniform float weatherWind, fireActivity, plumeScale, time;
 uniform bool emitFlames;
 
-void main() {
-    ivec3 cell = ivec3(gl_GlobalInvocationID);
-    ivec3 size = emitFlames ? imageSize(flameField) : imageSize(smokeField);
-    if (any(greaterThanEqual(cell, size))) return;
-    vec3 pos = mix(volumeMin, volumeMax, (vec3(cell) + .5) / vec3(size));
-    float gust = .81 + .20 * sin(2.4 * time - pos.y * 2.1) + .15 * sin(4.0 * time - pos.y * 3.8);
-    float lift = pow(max(pos.y - .16, 0.0), 1.25);
-    pos.xz -= vec2(.090, .044) * (weatherWind - 1.0) * gust * lift;
-    // Fit the base of the captured plume to the split logs. The hot updraft
-    // draws the tips inward, then the smoke is free to spread above them.
-    float column = 1.0 - smoothstep(1.25, 2.6, pos.y);
-    pos.xz *= 1.0 + (.09 + .34 * smoothstep(.25, 1.10, pos.y)) * column;
-    // Let the peripheral tongues emerge lower down the sloping wood pile.
-    float outer = smoothstep(.38, .95, length(pos.xz));
-    pos.y += .16 * outer * smoothstep(.12, .46, pos.y) * column;
-    pos.y -= .21 * max(pos.y - .16, 0.0) * (1.0 - smoothstep(1.70, 3.70, pos.y));
+bool insideCache(vec3 uv) {
+    return all(greaterThanEqual(uv, vec3(0.0))) && all(lessThanEqual(uv, vec3(1.0)));
+}
+
+// Positive, partition-of-unity cubic weights. The support slides from
+// [i-1..i+2] to [i..i+3] with matching first and second derivatives.
+vec4 weights;
+vec4 spline(float t) {
+    float s = 1.0 - t;
+    return vec4(s*s*s, 4.0 - 6.0*t*t + 3.0*t*t*t,
+                4.0 - 6.0*s*s + 3.0*s*s*s, t*t*t) / 6.0;
+}
+
+// Track the same rising sheet through all four samples. Use RMS in
+// linear flame space so moving bright folds survive interpolation.
+float visibleFlame(vec3 uv, float sourceY) {
+    if (!insideCache(uv)) return .0;
+    float cells = 7.0 * smoothstep(1.05, 1.46, sourceY);
+    vec3 stepY = vec3(0.0, cells / float(textureSize(frames[0], 0).y), 0.0);
+    vec3 q = uv - blend * stepY;
+    vec4 a = vec4(textureLod(frames[0], q - stepY, 0.0).g,
+                  textureLod(frames[1], q, 0.0).g,
+                  textureLod(frames[2], q + stepY, 0.0).g,
+                  textureLod(frames[3], q + 2.0*stepY, 0.0).g);
+    a *= a;
+    return sqrt(dot(weights, a*a));
+}
+
+// Feed the stationary wood from several azimuths of the same moving
+// cache. Rotate just the source lookup, never the fuel or the wind.
+vec2 turn(vec2 p, float angle) {
+    float c = cos(angle), s = sin(angle);
+    return mat2(c,s,-s,c) * p;
+}
+
+float sheets(vec3 pos) {
     vec3 uv = (pos - cacheMin) / (cacheMax - cacheMin);
-    vec4 value = vec4(0.0);
-    if (all(greaterThanEqual(uv, vec3(0.0))) && all(lessThanEqual(uv, vec3(1.0)))) {
-        // Resolve small folds once in the emission grid so the flame, its
-        // reflected light and the illumination of the smoke stay in sync.
-        if (emitFlames) {
-            vec3 flow = (pos - vec3(.08, 1.13, .04) * time) * vec3(1.44, .68, 1.44);
-            vec3 curl = textureLod(curlField, flow, 0.0).xyz;
-            float warp = mix(.023, .11, smoothstep(.16, 1.46, pos.y))
-                       * (1.0 - smoothstep(.92, 1.60, dot(pos.xz, pos.xz)));
-            uv += curl * warp / (cacheMax - cacheMin);
+    float a = visibleFlame(uv, pos.y);
+    // The two side updrafts shear independently, so the same pattern
+    // does not repeat at fixed angular intervals around the pile.
+    vec2 b = turn(pos.xz, 2.05 + .22 * sin(.91*time - 1.4*pos.y));
+    vec2 c = turn(pos.xz, -2.12 + .23 * sin(1.13*time - 1.7*pos.y + 1.8));
+    float v = visibleFlame((vec3(b.x,pos.y,b.y) - cacheMin)/(cacheMax - cacheMin), pos.y);
+    float w = visibleFlame((vec3(c.x,pos.y,c.y) - cacheMin)/(cacheMax - cacheMin), pos.y);
+    float side = .33 - .19 * smoothstep(.52, 1.24, pos.y);
+    // A vent favors one updraft. Advect that preference with the gas
+    // and let the sheets merge as they leave the crown.
+    vec3 mixW = vec3(1.0 - 2.0*side, side, side);
+    float split = 1.0 - smoothstep(.52, 1.03, pos.y);
+    if (split > 0.0) {
+        vec3 flow = vec3(pos.x * 1.05, pos.y * .43 - time * .62, pos.z * 1.05);
+        vec3 eddy = textureLod(curlField, flow, 0.0).xyz;
+        mixW *= 1.0 + .80 * split * clamp(eddy * 1.6, -1.0, 1.0);
+        mixW /= dot(mixW, vec3(1.0));
+    }
+    return sqrt(dot(mixW, vec3(a*a, v*v, w*w)));
+}
+
+// Displace two rising noise domains half a cycle apart. Each reseeds
+// only when its weight vanishes, so neither field scrolls indefinitely.
+vec3 domain(vec3 p, float phase, float travel, vec3 seed) {
+    p.y -= (fract(phase) - .5) * travel;
+    return p * vec3(.78, .47, .78) + floor(phase) * seed;
+}
+
+float sampleCache(vec3 world) {
+    if (fireActivity <= 0.0) return 0.0;
+    float h = world.y;
+    // Stretch the rising gas above the ember bed, leaving fuel, obstacles
+    // and wind in world space. Smoke follows the same cache coordinates.
+    float anchor = .16 + .57 * smoothstep(1., 1.3, plumeScale);
+    float sourceH = h + max(h - anchor, 0.) * (1. / plumeScale - 1.);
+    float spread = 1. + .38 * (plumeScale - 1.) * smoothstep(.18, 1.2, h);
+    // Bend gradually across layers so a gust cannot tear the hot core
+    // away from the stationary vents before it clears the logs.
+    float gust = .81 + .15 * sin(2.4 * time - h * 1.5) + .09 * sin(4.0 * time - h * 2.2);
+    float drift = (weatherWind - 1.0) * gust * pow(max(h - .16, 0.0), 1.25);
+    vec3 p = world;
+    p.xz -= vec2(.86, .42) * tanh(.094 * drift) * smoothstep(.36, 1.68, h);
+    float radius = length(p.xz);
+
+    // The shared cache mapping keeps smoke aligned with the rising column.
+    float gather = .95 + .18 * smoothstep(.20, 1.15, h) + .14 * smoothstep(1.15, 2.55, h);
+    gather /= spread;
+    vec3 pos = vec3(p.x * gather, sourceH - .46 * max(sourceH - .16, 0.0), p.z * gather);
+    if (!emitFlames) {
+        if (sourceH <= .9) return 0.0;
+        pos.y += .48 * max(0.0, sourceH - 2.6);
+        vec3 uv = (pos - cacheMin) / (cacheMax - cacheMin);
+        if (!insideCache(uv)) return 0.0;
+        vec4 smoke = vec4(textureLod(frames[0], uv, 0.0).r, textureLod(frames[1], uv, 0.0).r,
+                          textureLod(frames[2], uv, 0.0).r, textureLod(frames[3], uv, 0.0).r);
+        return dot(weights, smoke * smoke) * 1.65 * fireActivity * smoothstep(.9, 1.75, sourceH);
+    }
+
+    float width = .61 - .27 * smoothstep(.15,.96,h) - .08 * smoothstep(1.32,2.80,h);
+    width *= spread;
+    if (h < .05 || sourceH >= 3.04 || radius >= width + .18) return 0.0;
+    // The obstacle and cold bark never advect. RGBA = solid, pyrolysis,
+    // gas connected to the bed, cold exterior. Gas is only defined below 1.4 m.
+    vec4 fuel = vec4(0.0);
+    if (h < 1.4) fuel = textureLod(fuelField, world / vec3(2.4,1.4,2.4) + vec3(.5,0,.5), 0.0);
+    // Hot porous faces meet the flame right at the mesh. Preserve the
+    // insulating skin only on cold bark, with no free air gap at a vent.
+    float openAir = (1.0 - smoothstep(.22, .85, fuel.r)) * (1.0 - smoothstep(.08,.62,fuel.a));
+    if (openAir <= .0) return 0.0;
+
+    // Laminar-at-base, fluidly curling mid-to-upper sheets. Keep curl vertical-friendly
+    // so tongues read as vigorous upward flames instead of sideways blobs.
+    float turbulent = smoothstep(.22, 1.25, h) * (1.0 - .45 * fuel.g);
+    if (turbulent > 0.0) {
+        float ph = time / .76;
+        float travel = .64 + 1.20 * smoothstep(.20, 2.5, h);
+        vec3 a = domain(p, ph, travel, vec3(.39,.23,.67));
+        vec3 b = domain(p, ph + .5, travel, vec3(.71,.11,.29));
+        vec3 curl = mix(textureLod(curlField,b,0.0).xyz, textureLod(curlField,a,0.0).xyz,
+                        smoothstep(0.0, 1.0, 1.0 - abs(2.0 * fract(ph) - 1.0)));
+        pos += curl * vec3(.088,.055,.088) * turbulent;
+    }
+    // Pull the lower cache in towards the inclined wood. Release it into
+    // the free plume above the tips without scaling the plume height.
+    pos.xz *= 1.0 + .065 * smoothstep(.18,.76,h) * (1.0 - smoothstep(.76,1.45,h));
+    pos.y += .054 * smoothstep(1.12, 2.60, h);
+    // Vary the intake direction slowly across successive cache cycles.
+    pos.xz = turn(pos.xz, .23 * sin(.73*time - .84*h) + .14 * sin(1.27*time + .58*h));
+    float plume = sheets(pos);
+    float baseBoost = mix(1.29, 1.49, smoothstep(.68, 1.95, h));
+    float gas = smoothstep(.06, .53, fuel.b) * (1.0 - smoothstep(.83, 1.38, h));
+    // The packed center is oxygen-poor. Feed the sides of the gaps,
+    // releasing the restriction above the tips of the logs.
+    float enclosed = (1.0 - smoothstep(.10,.37,radius)) * (1.0 - smoothstep(.43,.93,h));
+    float outer = smoothstep(.36, .62, radius + .20 * h) * (1.0 - smoothstep(.64, 1.06, h));
+    float flame = (plume * baseBoost + .125 * gas) * (1.0 - .16 * outer);
+    // Trace the moving sheets back down the vents instead of lighting
+    // the entire static gas field. Only the connected path can burn.
+    if (gas > .0) {
+        float slope = mix(.23, .10, smoothstep(.38,.97,h));
+        vec3 lift = vec3(-pos.x * slope, .13, -pos.z * slope);
+        float nearSheet = sheets(pos + lift);
+        float farSheet = sheets(pos + 2.0*lift);
+        // A hot crown can feed the enclosed flue, but should not project
+        // a whole column down onto a small gap near the foot of a log.
+        float channel = max(nearSheet, mix(.88, .62, outer) * farSheet);
+        float vent = gas * (.045 + .80 * smoothstep(.055 + .07 * outer, .52, channel));
+        if (h < .84) {
+            // The longest sloping vents feed the crown from the coals.
+            vec3 crown = vec3(.48 * pos.x, pos.y + .34, .48 * pos.z);
+            float sheet = sheets(crown);
+            vent = max(vent, gas * .73 * smoothstep(.09, .53, sheet)
+                             * (1.0 - smoothstep(.55, .84, h)) * (1.0 - .47 * outer));
         }
-        vec2 a = textureLod(frameA, uv, 0.0).rg;
-        vec2 b = textureLod(frameB, uv, 0.0).rg;
-        vec2 data = mix(a * a, b * b, blend);
+        // Keep a warm foot under the moving sheet as it meets a fuel face.
+        vent = max(vent, .71 * smoothstep(.16,.70,fuel.g) * smoothstep(.015,.27,channel));
+        // Let only well-fed pockets carry a bright tongue up the outer
+        // face. The local sheet changes with the flow, the wood stays put.
+        if (outer > .0) {
+            vec3 flow = world * vec3(2.1, .72, 2.1);
+            flow.y -= time * .84;
+            float liftSpeed = textureLod(curlField, flow, 0.0).y;
+            float pocket = smoothstep(.035, .40, liftSpeed + .18 * fuel.g);
+            vent *= 1.0 - outer * mix(.23, .0, pocket);
+            float wick = smoothstep(.20, .62, fuel.b) * smoothstep(.07, .40, channel);
+            vent = max(vent, .87 * outer * wick * pocket);
+            // Carry a little more of the passing sheet down the hot gaps.
+            // Limit the extra gas to short, moving tongues inside the ring.
+            float gap = smoothstep(.22, .49, h) * (1.0 - smoothstep(.66, .92, h));
+            gap *= 1.0 - smoothstep(.49, .65, radius);
+            vent += .13 * outer * gap * pocket * smoothstep(.09, .34, channel)
+                  * smoothstep(.12, .44, fuel.b) * (1.0 - smoothstep(.55, .77, vent));
+        }
+        flame = max(flame, vent);
+    }
+    // Shape the shoulders along the tepee, not a cylinder over the
+    // perimeter. Above the wood the flow follows the wind again.
+    float support = openAir * smoothstep(.04, .12, h) * (1.0 - smoothstep(width, width + .18, radius));
+    support *= 1.0 - smoothstep(2.18, 3.04, sourceH);
+    support *= 1.0 - .32 * enclosed * (1.0 - .65 * fuel.g);
+    // More fuel keeps a tall sheet fed along its path. Small fires
+    // recede into the gaps instead of retaining a full-height white core.
+    float feed = 1. + .38 * (fireActivity - 1.);
+    return min(1.0, flame * feed) * support;
+}
+
+void main() {
+    weights = spline(blend);
+    ivec3 cell = ivec3(gl_GlobalInvocationID);
+    ivec3 size = emitFlames ? imageSize(rawFlame) : imageSize(smokeField);
+    bool valid = all(lessThan(cell, size));
+    vec3 world = mix(volumeMin, volumeMax, (vec3(cell) + .5) / vec3(size));
+    float value = valid ? sampleCache(world) : 0.0;
+    if (valid) {
         if (emitFlames) {
-            float flame = data.g;
-            float heat = smoothstep(.18, .87, flame) * mix(1.0, .76, smoothstep(.45, 1.65, pos.y));
-            vec3 spectrum = mix(vec3(1.0, .058, .001), vec3(1.0, .45, .043), heat);
-            spectrum = mix(spectrum, vec3(1.0, .79, .29), smoothstep(.70, 1.0, heat));
-            float extinction = flame * (.22 + .74 * flame);
-            float reaction = flame * flame * smoothstep(.09, .54, flame);
-            value = vec4(spectrum * (reaction * 74.0 * intensity), extinction) * fireActivity;
-        } else {
-            value.r = data.r * 2.3 * fireActivity;
+            // Short thermal memory, before the solid/connected-path check.
+            // Each invocation owns one texel, never a neighbor's history.
+            if (persistence.x > .0) {
+                float last = imageLoad(rawFlame, cell).r;
+                float weight = mix(persistence.x, persistence.y, smoothstep(.70, 1.85, world.y));
+                value = sqrt(mix(value * value, last * last, weight));
+                if (value < .012) value = .0;
+            }
+            imageStore(rawFlame, cell, vec4(value));
+        }
+        else imageStore(smokeField, cell, vec4(value));
+    }
+    // Each dispatch owns a different pair of bounds in the same SSBO.
+    uint lane = gl_LocalInvocationIndex;
+    if (lane < 9u) groupEnergy[lane] = 0u;
+    if (gl_LocalInvocationIndex == 0u) {
+        for (int axis = 0; axis < 3; ++axis) {
+            wgMin[axis] = size[axis];
+            wgMax[axis] = -1;
         }
     }
-    if (emitFlames) imageStore(flameField, cell, value);
-    else imageStore(smokeField, cell, value);
+    barrier();
+    // Eight sectors around the wood and one common budget for the
+    // wind-blown column. Fixed point keeps sums deterministic.
+    if (emitFlames && value > .14 && world.y >= .26) {
+        // Integrate in world space so a finer grid doesn't dim the fire.
+        vec3 cm = 100.0 * (volumeMax - volumeMin) / vec3(size);
+        uint heat = uint(round(80.0 * cm.x * cm.y * cm.z * value * value * value));
+        if (world.y >= 1.22) atomicAdd(groupEnergy[8], heat);
+        else if (length(world.xz) > .19) {
+            int sector = int(floor(atan(world.z,world.x) * 1.27323954 + 8.5)) % 8;
+            atomicAdd(groupEnergy[sector], heat);
+        }
+    }
+    if (value > (emitFlames ? .0 : .009)) {
+        for (int axis = 0; axis < 3; ++axis) {
+            atomicMin(wgMin[axis], cell[axis]);
+            atomicMax(wgMax[axis], cell[axis]);
+        }
+    }
+    barrier();
+    if (emitFlames && lane < 9u && groupEnergy[lane] > 0u)
+        atomicAdd(energy[lane], groupEnergy[lane]);
+    if (gl_LocalInvocationIndex == 0u && wgMax[0] >= 0) {
+        int base = emitFlames ? 0 : 6;
+        for (int axis = 0; axis < 3; ++axis) {
+            atomicMin(bounds[base + axis], wgMin[axis]);
+            atomicMax(bounds[base + 3 + axis], wgMax[axis]);
+        }
+    }
 }

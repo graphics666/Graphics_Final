@@ -6,10 +6,14 @@ layout(binding = 3) uniform sampler3D flameField;
 layout(binding = 4) uniform sampler2DArray skyLighting;
 layout(binding = 5) uniform sampler3D smokeNoise;
 layout(binding = 6) uniform sampler3D smokeOpticalDepth;
+layout(binding = 7) uniform sampler3D flameCurl;
 layout(binding = 8) uniform samplerCube fireShadow;
 layout(binding = 9) uniform sampler2D scenery;
 layout(binding = 10) uniform sampler2D sceneDepth;
+layout(binding = 11) uniform sampler2D sootLut;
+layout(binding = 12) uniform sampler3D fuelField;
 layout(binding = 15) uniform sampler2D fireLights;
+layout(std430, binding = 2) readonly buffer FlameBounds { int bounds[12]; };
 
 uniform vec2 resolution, projection, clipRange;
 uniform vec3 eye, rightAxis, upAxis, frontAxis, moonDirection;
@@ -17,8 +21,8 @@ uniform vec3 skyWeights, skyAngles, directLight, shadowDirection;
 uniform vec3 duskSky, stormTint;
 uniform vec3 cloudShadow;
 uniform vec3 fluidMin, fluidMax, flameMin, flameMax;
-uniform vec3 cacheMin, cacheMax;
 uniform float fluidTime, fluidSmokeWeight;
+uniform float flameIntensity;
 uniform bool cachedFire, prefilteredSky;
 uniform vec2 skyWeather;
 uniform float hearthGlow;
@@ -65,6 +69,17 @@ vec2 intersectBox(vec3 lo, vec3 hi, vec3 invRay, float opaque) {
     return vec2(max(0.0, max(near.x, max(near.y, near.z))), min(opaque, min(far.x, min(far.y, far.z))));
 }
 
+// Bounds are reduced in the destination grids after stretch and wind.
+// Pad both ranges for trilinear filtering and half-step integration.
+vec2 occupied(int base, vec3 low, vec3 high, ivec3 size, vec3 invRay, float opaque) {
+    if (bounds[base] > bounds[base + 3]) return vec2(opaque, 0.0);
+    vec3 cell = (high - low) / vec3(size);
+    vec3 lo = vec3(bounds[base], bounds[base+1], bounds[base+2]);
+    vec3 hi = vec3(bounds[base+3], bounds[base+4], bounds[base+5]);
+    return intersectBox(max(low, low + (lo - 1.0) * cell),
+                        min(high, low + (hi + 2.0) * cell), invRay, opaque);
+}
+
 // The broad visibility map is baked from the center of the hearth.
 float fireAirShadow(vec3 p) {
     vec3 dir = p - vec3(0.0, 1.16, 0.0);
@@ -72,6 +87,72 @@ float fireAirShadow(vec3 p) {
     if (major < .18) return 1.0;
     float ref = (24.0 - 24.0 * .09 / major) / (24.0 - .09);
     return step(ref - .0035, texture(fireShadow, dir).r);
+}
+
+// In cached mode only, alpha carries the unlit scalar instead of extinction.
+// Shape the reaction front after interpolation, in the moving plume's frame.
+vec4 sampleFlame(vec3 p, vec3 scale, float detailWeight) {
+    vec3 uv = (p - flameMin) * scale;
+    vec4 field = textureLod(flameField, uv, 0.0);
+    if (!cachedFire) return field;
+    float f = field.a;
+    if (f <= .10) return vec4(0.0);
+
+    // Sub-cell ripples bend existing sheets. Keep the base laminar & smooth,
+    // then add crisp curling vertical ribbons above the logs.
+    // The contact layer is already resolved against the actual wood.
+    // Do not warp it a second time across a bark/air boundary.
+    float weight = detailWeight * smoothstep(.82, 1.38, p.y);
+    if (weight > .0) {
+        float ph = fluidTime / .36;
+        vec3 q = p * vec3(2.45, 1.34, 2.45);
+        float travel = .70 + 1.04 * smoothstep(.20, 2.5, p.y);
+        vec3 a = q + floor(ph) * vec3(.39,.23,.67);
+        vec3 b = q + floor(ph + .5) * vec3(.71,.11,.29);
+        a.y -= travel * (fract(ph) - .5);
+        b.y -= travel * (fract(ph+.5) - .5);
+        vec3 curl = mix(textureLod(flameCurl,b,0.0).xyz, textureLod(flameCurl,a,0.0).xyz,
+                        smoothstep(0.0, 1.0, 1.0 - abs(2.0 * fract(ph) - 1.0)));
+        vec3 bend = curl * inversesqrt(1.0 + dot(curl,curl));
+        f = textureLod(flameField, uv + bend * (.022 * weight) * scale, 0.0).a;
+    }
+    float upper = smoothstep(.70, 2.50, p.y);
+    float tip = smoothstep(1.90, 2.95, p.y);
+    // A cooler soot mantle extends outside the thin incandescent folds.
+    // Set the color locally, before overlapping layers accumulate in HDR.
+    float radius = length(p.xz);
+    float hearth = (1.0 - smoothstep(.11, .36, radius)) * (1.0 - smoothstep(.39, .85, p.y));
+    float foot = smoothstep(.36, .62, radius + .20 * p.y) * (1.0 - smoothstep(.64, 1.06, p.y));
+    float front = smoothstep(.36, .48, f - .04 * tip - .05 * foot);
+    float mantle = smoothstep(.42, .73, f);
+    float core = smoothstep(.75, .95, f) * (1.0 - .19 * foot);
+    float heat = clamp(.16 + .24 * mantle + .60 * core - .10 * upper - .12 * tip - .17 * hearth, 0.0, 1.0);
+    float sigma = front * (2.45 * f*f*f + .54 * mantle) * (1.0 - .40 * upper);
+    vec3 emission = vec3(0.0);
+    if (sigma > .0) {
+        vec3 source = textureLod(sootLut, vec2(.08 + .78 * heat,.5), 0.0).rgb;
+        float gain = mix(15.0, 10.0, upper) * (1.0 - .56 * hearth);
+        vec3 balance = mix(vec3(1.0, .40, .11), vec3(1.19, .96, .67), core);
+        emission = sigma * source * gain * balance;
+    }
+    // Nascent gas in oxygen-rich pockets immediately over the inner coals.
+    if (p.y < .36 && hearth > .0 && dot(p.xz,p.xz) < .1764 && f < .40 && skyWeights.z > .0) {
+        vec4 fuel = textureLod(fuelField, p / vec3(2.4,1.4,2.4) + vec3(.5,0,.5), 0.0);
+        float blue = fuel.g * smoothstep(.18,.52,fuel.b) * (1.0 - max(fuel.r,fuel.a))
+                   * smoothstep(.11,.24,f) * (1.0 - smoothstep(.27,.40,f))
+                   * (1.0 - smoothstep(.30,.42,length(p.xz))) * (1.0 - smoothstep(.22,.36,p.y)) * skyWeights.z;
+        emission += vec3(.045,.36,1.0) * (4.5 * blue);
+        sigma += .12 * blue;
+    }
+    return vec4(emission * flameIntensity, sigma) * hearthGlow;
+}
+
+void integrate(vec4 medium, float ds, inout vec3 radiance, inout float trans) {
+    if (medium.a > .0008) {
+        float transmitted = exp(-medium.a * ds);
+        radiance += trans * medium.rgb * ((1.0 - transmitted) / medium.a);
+        trans *= transmitted;
+    }
 }
 
 void main() {
@@ -103,6 +184,7 @@ void main() {
             float heightFade = exp(-max(p.y - .3, 0.0) * .58);
             float grain = textureLod(smokeNoise, p * .22 - vec3(0.0, fluidTime * .05, 0.0), 0.0).g;
             float airDensity = .0085 * heightFade * (.75 + .5 * grain);
+            if (cachedFire) airDensity *= .55 * smoothstep(.60, 1.56, p.y);
             float phase = .32 + .68 * hg(.42, dot(rd, toFire * inversesqrt(max(d2, 1e-4))));
             airGlow += lightEnergy * .14 * fireAirShadow(p) * airDensity * phase / (.55 + d2 * 1.15) * stepSize;
         }
@@ -117,8 +199,18 @@ void main() {
     vec2 flameRange = intersectBox(flameMin, flameMax, invRay, opaque);
     vec3 fluidScale = 1.0 / (fluidMax - fluidMin);
     vec3 flameScale = 1.0 / (flameMax - flameMin);
+    vec2 activeRange = volume;
+    if (cachedFire) {
+        flameRange = occupied(0, flameMin, flameMax, textureSize(flameField, 0), invRay, opaque);
+        vec2 smokeRange = occupied(6, fluidMin, fluidMax, textureSize(fluidField, 0), invRay, opaque);
+        activeRange = vec2(min(smokeRange.x, flameRange.x), max(smokeRange.y, flameRange.y));
+    }
     float dt = clamp((volume.y - volume.x) / 118.0, .016, .028);
     float jitter = .18 + .64 * hash(gl_FragCoord.xy);
+    float flameJitter = .5 + .17 * (jitter - .5);
+    float detailWeight = 1.0 - smoothstep(.006, .020, 2.0 * length(eye - vec3(0, 1, 0)) / (resolution.y * projection.y));
+    if (cachedFire && flameRange.y > flameRange.x)
+        dt = min(dt, mix(.028, .015, detailWeight));
     float trans = 1.0;
     vec3 radiance = vec3(0.0);
     vec3 skyScattering = smokeSky() * 1.32;
@@ -133,7 +225,6 @@ void main() {
 
     // Clip only the loop limits. Keep the original step spacing, sample
     // indices and final partial segment, including for rays starting inside.
-    vec2 activeRange = cachedFire ? intersectBox(cacheMin, cacheMax, invRay, volume.y) : volume;
     int firstStep = int(clamp((activeRange.x - volume.x) / dt, 0.0, 360.0));
     for (int i = firstStep; i < 360; ++i) {
         float segmentStart = volume.x + float(i) * dt;
@@ -142,16 +233,12 @@ void main() {
         float t = segmentStart + stepLength * jitter;
         vec3 p = eye + rd * t;
         vec3 fluidUV = (p - fluidMin) * fluidScale;
-        vec4 flame = vec4(0.0);
-        if (t >= flameRange.x && t < flameRange.y)
-            flame = textureLod(flameField, (p - flameMin) * flameScale, 0.0);
-
         float density = textureLod(fluidField, fluidUV, 0.0).r;
         float sigmaSmoke = 0.0;
         vec3 smokeLight = vec3(0.0);
         if (density > .01) {
             if (cachedFire) {
-                sigmaSmoke = density * .52 * fluidSmokeWeight;
+                sigmaSmoke = density * mix(.22, .52, smoothstep(1.35, 2.85, p.y)) * fluidSmokeWeight;
             } else {
                 vec3 flow = p - vec3(.10, .78, .035) * fluidTime;
                 float erosion = textureLod(smokeNoise, flow * .64, 0.0).a;
@@ -188,13 +275,30 @@ void main() {
             }
         }
 
-        float sigma = flame.a + sigmaSmoke;
-        if (sigma > .0008) {
-            float transmitted = exp(-sigma * stepLength);
-            radiance += trans * (flame.rgb + sigmaSmoke * smokeLight) * ((1.0 - transmitted) / sigma);
-            trans *= transmitted;
-            if (trans < .006) break;
+        // Reuse the original smoke sample for both halves. Check each flame
+        // sample independently so a gap at the midpoint cannot erase a sheet.
+        vec4 smoke = vec4(sigmaSmoke * smokeLight, sigmaSmoke);
+        float lo = max(segmentStart, flameRange.x);
+        float hi = min(segmentStart + stepLength, flameRange.y);
+        if (hi > lo) {
+            float ds = .5 * (hi - lo);
+            // A fixed phase along the ray avoids alternating short/long
+            // gaps at cell boundaries, especially against sloping wood.
+            float first = lo + ds * (cachedFire ? .5 + .65 * (jitter - .5) : flameJitter);
+            vec4 a = sampleFlame(eye + rd * first, flameScale, detailWeight);
+            vec4 b = sampleFlame(eye + rd * (first + ds), flameScale, detailWeight);
+            if (a.a + b.a > 0.0) {
+                if (lo > segmentStart) integrate(smoke, lo - segmentStart, radiance, trans);
+                integrate(smoke + a, ds, radiance, trans);
+                integrate(smoke + b, ds, radiance, trans);
+                if (hi < segmentStart + stepLength)
+                    integrate(smoke, segmentStart + stepLength - hi, radiance, trans);
+                if (trans < .006) break;
+                continue;
+            }
         }
+        integrate(smoke, stepLength, radiance, trans);
+        if (trans < .006) break;
     }
     // A few samples locate the hot part of the updraft for background shimmer.
     vec2 heatRange = intersectBox(vec3(-1.65, .45, -1.65), vec3(1.65, 3.7, 1.65), invRay, volume.y);

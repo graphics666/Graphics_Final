@@ -3,8 +3,11 @@
 #include "shader.h"
 #include "math_utils.h"
 #include <string>
+#include <vector>
 
 class FireCache;
+struct Vertex;
+struct HearthMesh;
 
 struct SimParams {
     bool warehouseEnv = true; // Unified masterpiece scene (true = Industrial Warehouse, false = Pure Black Studio)
@@ -94,6 +97,7 @@ public:
     void Step(const SimParams& p, float dt, float time);
     void StepEmbers(const SimParams& p, float dt, float time);
     void UpdateLighting(const SimParams& p, float time);
+    void BakeFuel(const std::vector<Vertex>& mesh, const HearthMesh& fuel, GLuint atlas);
     void UpdateCachedLighting(const SimParams& p, const FireCache& cache, float wind, float fireActivity, float time);
     void UpdateSmokeTransmission(float smokeDensity, float time, Vec3 lightDirection, bool cachedFire);
     void Warmup(const SimParams& p, int frames, float& simTime);
@@ -102,18 +106,30 @@ public:
     GLuint GetFieldTex() const { return fieldTex[fieldIdx]; }
     GLuint GetLightTex() const { return lightIdx < 0 ? lightSeedTex : lightTex[lightIdx]; }
     GLuint GetFlameTex() const { return flameTex; }
+    GLuint GetSootLut() const { return sootLut; }
+    GLuint GetFuelTex() const { return fuelTex; }
+    GLuint GetFlameBounds() const { return flameBounds; }
     GLuint GetFireLights() const { return fireLights; }
     GLuint GetSmokeOpticalDepth() const { return smokeOpticalDepth; }
-    static Vec3 FlameMin() { return {-1.60f, .0f, -1.60f}; }
-    static Vec3 FlameMax() { return {1.60f, 2.88f, 1.60f}; }
+    // Reserve more room downwind (+X). Leave a filtering margin even
+    // at maximum drift, and spend the remaining texels on the wood.
+    Vec3 FlameMin() const { return rawFlame ? Vec3{-.96f, 0.f, -.96f} : Vec3{-1.60f, 0.f, -1.60f}; }
+    Vec3 FlameMax() const { return rawFlame ? Vec3{1.32f, cachedTop, .96f} : Vec3{1.60f, 2.88f, 1.60f}; }
 
 private:
+    int flameHeight = 112;
+    GLuint rawFlame = 0, fuelTex = 0, sootLut = 0;
+    float cachedTop = 3.12f;
+    float previousFlameTime = -1.f;
     GLuint flameTex = 0;
+    GLuint flameBounds = 0;
+    void (APIENTRY *glBufferSubData)(GLenum, GLintptr, GLsizeiptr, const void*) = nullptr;
     GLuint fireLights = 0;
     GLuint lightSeedTex = 0;
     GLuint smokeOpticalDepth = 0;
     Shader csFlame;
     Shader csCachedFire;
+    Shader csSharpen;
     Shader csFireLights;
     Shader csSmokeTransmission;
 

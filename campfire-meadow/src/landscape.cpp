@@ -724,20 +724,23 @@ struct Builder {
         }
     }
 
-    void hearth(const std::vector<std::vector<RockVertex>>& scannedRocks) {
+    void hearth(const std::vector<std::vector<RockVertex>>& scannedRocks, HearthMesh& fuel) {
         ashMound();
 
         // Dense bed of glowing jagged charcoal & embers
+        fuel.coals = v.size();
         for (int i = 0; i < 82; ++i) {
             float a = random(0.f, 2.f * pi);
             float r = sqrtf(random()) * .82f;
             float s = random(.045f, .14f);
             float x = r * cosf(a), z = r * sinf(a);
             float y = groundHeight(x, z) + .10f * (1.f - r * r * .9f) + .02f;
-            rock({x, y, z}, {s * 1.35f, s * .65f, s * .95f}, Coal, 5, 8);
+            Vec3 radii{s * 1.35f, s * .65f, s * .95f};
+            rock({x, y, z}, radii, Coal, 5, 8);
         }
 
         // Authentic multi-layered tepee & cross-lay split firewood logs
+        fuel.logs = v.size();
         for (int i = 0; i < 8; ++i) {
             float a = 2.f * pi * i / 8.f + random(-.16f, .16f);
             float r = random(.76f, .96f);
@@ -750,6 +753,7 @@ struct Builder {
             log(wood.base, wood.tip, wood.radius, wood.tipRadius, Firewood, wood.sides, wood.segments, wood.bend);
 
         // Fallen twigs & spare kindling around the outside of the hearth
+        fuel.end = v.size();
         for (int i = 0; i < 24; ++i) {
             float a = random(0.f, 2.f * pi);
             float r = random(1.38f, 3.6f);
@@ -2387,12 +2391,12 @@ float groundHeight(float x, float z) {
 std::vector<Vertex> makeLandscape(size_t& meadowStart, size_t& meadowEnd, const std::filesystem::path& scannedRocks,
                                   const std::filesystem::path& saplings, const std::filesystem::path& matureFirs,
                                   const MountainSurface& surface,
-                                  std::vector<TreeWindRange>& trees) {
+                                  std::vector<TreeWindRange>& trees, HearthMesh& fuel) {
     Builder b;
     // Reserve the unindexed terrain and tree triangles before building the scene.
     b.v.reserve(3 * 8'900'000);
     auto grid = b.terrainGrid();
-    b.hearth(loadScannedRocks(scannedRocks));
+    b.hearth(loadScannedRocks(scannedRocks), fuel);
     b.clearingDebris();
     meadowStart = b.v.size();
     b.meadow();

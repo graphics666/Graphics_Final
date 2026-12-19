@@ -10,6 +10,7 @@ uniform ivec3 u_LightGridSize;
 uniform int u_Pass; // 0 seeds the field, subsequent passes diffuse one cell per bounce.
 uniform float u_SmokeDensity;
 uniform vec3 fluidMin, fluidMax, flameMin, flameMax;
+uniform bool cachedFire;
 
 void main() {
     ivec3 gid = ivec3(gl_GlobalInvocationID);
@@ -20,8 +21,14 @@ void main() {
         float smoke = texture(u_SeedOrFields, uvw).r * u_SmokeDensity;
         vec3 flameUV = (mix(fluidMin, fluidMax, uvw) - flameMin) / (flameMax - flameMin);
         vec3 em = vec3(0);
-        if (all(greaterThan(flameUV, vec3(0))) && all(lessThan(flameUV, vec3(1))))
-            em = texture(flameField, flameUV).rgb;
+        if (all(greaterThan(flameUV, vec3(0))) && all(lessThan(flameUV, vec3(1)))) {
+            // Integrate over the height of the coarser smoke-light cell.
+            vec3 dy = vec3(0, .25 * (fluidMax.y - fluidMin.y) /
+                              (float(u_LightGridSize.y) * (flameMax.y - flameMin.y)), 0);
+            em = cachedFire ? .5 * (texture(flameField, flameUV - dy).rgb +
+                                    texture(flameField, flameUV + dy).rgb)
+                            : texture(flameField, flameUV).rgb;
+        }
         imageStore(u_LightOut, gid, vec4(em, smoke));
     } else {
         vec4 seed = texelFetch(u_SeedOrFields, gid, 0);

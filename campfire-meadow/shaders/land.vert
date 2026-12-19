@@ -13,6 +13,7 @@ uniform float windStrength;
 uniform float winter;
 uniform float leafLoss, leafFall, bloomPhase, surfaceExtent;
 layout(binding=16) uniform sampler2D groundHeights;
+uniform bool opaqueOnly;
 uniform float orthoExtent;
 uniform float reflectionPlane;
 out vec3 worldPos,worldNormal;
@@ -59,6 +60,12 @@ void fallingBlade(inout vec3 p, inout vec3 n, float seed, bool petal) {
 
 void main() {
     material = int(kindTint.x + .5);
+    // A cutout can leave individual MSAA samples uncovered. Skip the whole
+    // triangle in the depth prepass, including needles with seasonal thinning.
+    if (opaqueOnly && (material == 2 || material == 21 || (material >= 35 && material <= 37))) {
+        gl_Position = vec4(2., 2., 2., 1.);
+        return;
+    }
     tint = kindTint.y;
     vec3 p = position;
     vec3 n = normal;

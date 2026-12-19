@@ -14,9 +14,11 @@ WeatherHudLayout WeatherHudLayout::ForWindow(int windowWidth, int windowHeight, 
 int WeatherHudLayout::ControlAt(double cursorX, double cursorY) const {
     if (cursorX < x || cursorX >= x + width * scale ||
         cursorY < y || cursorY >= y + height * scale) return HudControls::None;
-    if (cursorY >= y + 233.f * scale) return HudControls::Resolution;
-    if (cursorY >= y + 153.5f * scale) return HudControls::Season;
-    return cursorY < y + 79.5f * scale ? HudControls::Time : HudControls::Weather;
+    const double localY = (cursorY - y) / scale;
+    if (localY >= buttonY - 34) return HudControls::Resolution;
+    for (int i = HudControls::Time; i < HudControls::Fire; ++i)
+        if (localY < trackY[i] + 32.5f) return i;
+    return HudControls::Fire;
 }
 
 int WeatherHudLayout::PresetAt(double cursorX, double cursorY) const {
@@ -50,9 +52,9 @@ void WeatherHud::Init(const std::string& vertexPath, const std::string& fragment
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 }
 
-void WeatherHud::UpdateLabels(float scale, RenderSize scene, int precipitation) {
+void WeatherHud::UpdateLabels(float scale, RenderSize scene, int precipitation, FireStatus status) {
     if (labelScale == scale && labelSize.width == scene.width && labelSize.height == scene.height &&
-        labelPrecipitation == precipitation) return;
+        labelPrecipitation == precipitation && labelFireStatus == status) return;
     auto px = [scale](int units) { return int(std::lround(units * scale)); };
     const int width = px(int(WeatherHudLayout::width)), height = px(int(WeatherHudLayout::height));
     BITMAPINFO info{};
@@ -86,7 +88,8 @@ void WeatherHud::UpdateLabels(float scale, RenderSize scene, int precipitation) 
     draw(L"时间", 18, 12, 282, DT_LEFT);
     draw(L"天气", 18, 86, 282, DT_LEFT);
     draw(L"季节", 18, 160, 282, DT_LEFT);
-    draw(L"渲染分辨率", 18, 239, 282, DT_LEFT);
+    draw(L"火焰大小", 18, 234, 282, DT_LEFT);
+    draw(L"渲染分辨率", 18, 313, 282, DT_LEFT);
     SelectObject(dc, small);
     for (int row = 0; row < 2; ++row) {
         const wchar_t* left  = row == 0 ? L"白天" : L"晴朗";
@@ -101,8 +104,17 @@ void WeatherHud::UpdateLabels(float scale, RenderSize scene, int precipitation) 
     draw(L"夏", 87, 206, 127, DT_CENTER);
     draw(L"秋", 173, 206, 213, DT_CENTER);
     draw(L"冬", 18, 206, 282, DT_RIGHT);
+    const wchar_t* fireNote = L"亮条表示实际火势";
+    if (status == FireStatus::Off) fireNote = L"手动关闭";
+    if (status == FireStatus::Drenched) fireNote = L"雨停后自动复燃";
+    if (status == FireStatus::Damped)
+        fireNote = precipitation == 2 ? L"降雪减弱火势" : L"降水减弱火势";
+    draw(fireNote, 98, 237, 282, DT_RIGHT);
+    draw(L"熄灭", 18, 280, 282, DT_LEFT);
+    draw(L"默认", 18, 280, 282, DT_CENTER);
+    draw(L"旺火", 18, 280, 282, DT_RIGHT);
     std::wstring sizeText = std::to_wstring(scene.width) + L" × " + std::to_wstring(scene.height);
-    draw(sizeText.c_str(), 120, 242, 282, DT_RIGHT);
+    draw(sizeText.c_str(), 120, 316, 282, DT_RIGHT);
     for (int i = 0; i < int(renderPresets.size()); ++i) {
         int left = WeatherHudLayout::buttonX + i * WeatherHudLayout::buttonStride;
         RECT bounds{px(left), px(WeatherHudLayout::buttonY), px(left + WeatherHudLayout::buttonStride),
@@ -130,9 +142,11 @@ void WeatherHud::UpdateLabels(float scale, RenderSize scene, int precipitation) 
     labelScale = scale;
     labelSize = scene;
     labelPrecipitation = precipitation;
+    labelFireStatus = status;
 }
 
-void WeatherHud::Draw(const WeatherHudLayout& layout, RenderSize display, RenderSize scene, const HudControls& controls) {
+void WeatherHud::Draw(const WeatherHudLayout& layout, RenderSize display, RenderSize scene, const HudControls& controls,
+                      float fireActivity, float fireTarget) {
     shader.Use();
     shader.SetVec2("resolution", float(display.width), float(display.height));
     shader.SetVec2("windowSize", float(layout.windowWidth), float(layout.windowHeight));
@@ -142,13 +156,18 @@ void WeatherHud::Draw(const WeatherHudLayout& layout, RenderSize display, Render
     shader.SetVec2("buttonSize", float(layout.buttonStride), float(layout.buttonHeight));
     shader.SetFloat("panelScale", layout.scale);
     shader.SetVec3("values", controls.dayPhase, controls.weather, controls.season);
+    shader.SetVec2("fire", controls.fireSize, HudControls::FirePosition(fireActivity));
     shader.SetInt("focus", controls.focus);
     shader.SetInt("preset", controls.preset);
     shader.SetInt("hoveredPreset", controls.hoveredPreset);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, labels);
     float snow = controls.SnowFraction();
-    UpdateLabels(std::max(1.f, layout.scale), scene, snow < .05f ? 0 : snow < .95f ? 1 : 2);
+    FireStatus status = FireStatus::Normal;
+    if (controls.fireSize == 0.f) status = FireStatus::Off;
+    else if (fireTarget == 0.f) status = FireStatus::Drenched;
+    else if (fireTarget < controls.FirePower()) status = FireStatus::Damped;
+    UpdateLabels(std::max(1.f, layout.scale), scene, snow < .05f ? 0 : snow < .95f ? 1 : 2, status);
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glDrawArrays(GL_TRIANGLES, 0, 3);

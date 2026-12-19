@@ -4,7 +4,7 @@
 
 **[浏览 28 张 4K 实机截图](campfire-meadow/previews/README.md)**　·　[操作与渲染说明](campfire-meadow/README.md)　·　[技术架构](#技术架构)　·　[本地构建](#本地构建)　·　[Windows 构建与下载](https://github.com/graphics666/Graphics_Final/actions/workflows/windows.yml)
 
-篝火山谷是一个用 C++ 和 OpenGL 4.3 实时渲染的山地营地。右上角的三个滑杆分别控制**时间、天气、季节**。可以停在两个刻度之间，也可以按空格暂停动画，单独改变其中一项，观察光影、植被和地表的变化。
+篝火山谷是一个用 C++ 和 OpenGL 4.3 实时渲染的山地营地。右上角的四个滑杆分别控制**时间、天气、季节和火焰大小**。可以停在两个刻度之间，也可以按空格暂停动画，单独改变其中一项，观察光影、植被和地表的变化。
 
 ## 同一座山谷的四季
 
@@ -23,7 +23,7 @@
 | :---: | :---: |
 | [![松树基部向外展开，粗根分叉后没入泥土](campfire-meadow/previews/thumbs/roots-summer.webp)](campfire-meadow/previews/4k/roots-summer.webp) | [![相同机位的雪地，树干旁仍露出几段粗根](campfire-meadow/previews/thumbs/roots-winter.webp)](campfire-meadow/previews/4k/roots-winter.webp) |
 
-[林下近景](campfire-meadow/previews/README.md#林下近景)还记录了营地左侧花树下的春末落花与秋日落叶。[完整画廊](campfire-meadow/previews/README.md)列出了每张图的机位和三个滑杆的数值。
+[林下近景](campfire-meadow/previews/README.md#林下近景)还记录了营地左侧花树下的春末落花与秋日落叶。[完整画廊](campfire-meadow/previews/README.md)列出了每张图的机位和时间、天气、季节设置。
 
 ## 快速上手
 
@@ -52,7 +52,7 @@
 
 | 阶段 | 主要工作 | 关键代码 |
 | --- | --- | --- |
-| 1. 更新环境 | 将时间、天气、季节转换成日月方向、风力、雨雪比例、花期和落叶量。计算着色器更新火焰、火星和雨滴落点。 | [主循环与 `sceneWeather`](campfire-meadow/src/main.cpp) · [雨滴落点](campfire-meadow/shaders/rain_impacts.comp) |
+| 1. 更新环境 | 将时间、天气、季节转换成日月方向、风力、雨雪比例、花期和落叶量。根据设定的火焰大小和降水情况计算目标火势。计算着色器更新火焰、火星和雨滴落点。 | [主循环与 `sceneWeather`](campfire-meadow/src/main.cpp) · [雨滴落点](campfire-meadow/shaders/rain_impacts.comp) |
 | 2. 阴影与反射 | 按需更新日光和月光的阴影，复用启动时生成的篝火六面深度贴图。水洼可见时，用镜像相机以半分辨率重绘反射区域。 | [阴影深度](campfire-meadow/shaders/depth.frag) · [水面反射](campfire-meadow/shaders/puddle.frag) |
 | 3. 场景绘制 | 在带 4× MSAA 的 HDR 缓冲区绘制天空、地形、植被和水面。材质结合 GGX 微表面高光、天空环境光与局部火光。 | [顶点变换](campfire-meadow/shaders/land.vert) · [材质与光照](campfire-meadow/shaders/land.frag) |
 | 4. 大气与动效 | 结合场景深度计算环境遮蔽、山雾和体积火焰，再用实例化绘制批量渲染火星、雨滴、溅水和雪花。 | [大气散射](campfire-meadow/shaders/atmosphere.frag) · [火焰与烟雾](campfire-meadow/shaders/fire.frag) |
