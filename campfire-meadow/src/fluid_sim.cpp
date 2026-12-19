@@ -1,12 +1,21 @@
 #include "fluid_sim.h"
 #include "fire_cache.h"
 #include "landscape.h"
+#include "soot_lut.h"
+#include <GLFW/glfw3.h>
 #include <vector>
 #include <random>
 #include <cstdio>
 
 static int DivUp(int a, int b) { return (a + b - 1) / b; }
-static constexpr int flameWidth = 144, flameHeight = 112;
+static constexpr int flameWidth = 144, cachedHeight = 168;
+static constexpr int fuelWidth = 120, fuelHeight = 70;
+static constexpr GLint emptyFlameBounds[] = {
+    flameWidth, cachedHeight, flameWidth, -1, -1, -1,
+    FluidSim::kGridX, FluidSim::kGridY, FluidSim::kGridZ, -1, -1, -1,
+    0, 0, 0, 0, 0, 0, 0, 0, 0 // eight angular bins and the free plume
+};
+static constexpr GLbitfield bufferUpdateBarrier = 0x00000200; // GL_BUFFER_UPDATE_BARRIER_BIT
 static constexpr int fireLightColumns = 5; // Four lobes and an aggregate for fog and contact.
 static constexpr int transmissionWidth = 40, transmissionHeight = 56;
 
@@ -31,7 +40,8 @@ bool FluidSim::LoadShaders(const std::string& shaderDir, bool cachedFire) {
     ok &= csFireLights.LoadCompute(shaderDir + "/fire_lights.comp");
     ok &= csSmokeTransmission.LoadCompute(shaderDir + "/smoke_transmission.comp");
     ok &= csParticles.LoadCompute(shaderDir + "/particles.comp");
-    if (cachedFire) return ok && csCachedFire.LoadCompute(shaderDir + "/cached_fire.comp");
+    if (cachedFire) return ok && csCachedFire.LoadCompute(shaderDir + "/cached_fire.comp")
+                              && csSharpen.LoadCompute(shaderDir + "/flame_sharpen.comp");
 
     ok &= csAdvect.LoadCompute(shaderDir + "/fluid_advect.comp");
     ok &= csForces.LoadCompute(shaderDir + "/fluid_forces.comp");
@@ -47,6 +57,22 @@ bool FluidSim::Init(const std::string& shaderDir, bool cachedFire) {
     if (!LoadShaders(shaderDir, cachedFire)) return false;
 
     if (cachedFire) {
+        glBufferSubData = reinterpret_cast<decltype(glBufferSubData)>(glfwGetProcAddress("glBufferSubData"));
+        if (!glBufferSubData) return false;
+        glGenBuffers(1, &flameBounds);
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, flameBounds);
+        glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(emptyFlameBounds), nullptr, GL_DYNAMIC_DRAW);
+        flameHeight = cachedHeight;
+        rawFlame = Create3DTexture(flameWidth, flameHeight, flameWidth, GL_R16F, GL_CLAMP_TO_EDGE);
+        fuelTex = Create3DTexture(fuelWidth, fuelHeight, fuelWidth, GL_RGBA16F, GL_CLAMP_TO_EDGE);
+        auto lut = soot::buildLut();
+        glGenTextures(1, &sootLut);
+        glBindTexture(GL_TEXTURE_2D, sootLut);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, int(lut.size()), 1, 0, GL_RGBA, GL_FLOAT, lut.data());
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glBindTexture(GL_TEXTURE_2D, 0);
         // Cached frames supply only density. Embers sample a constant zero velocity.
         fieldTex[0] = Create3DTexture(kGridX, kGridY, kGridZ, GL_R16F, GL_CLAMP_TO_EDGE);
         velTex[0] = Create3DTexture(1, 1, 1, GL_RGBA16F, GL_CLAMP_TO_EDGE);
@@ -61,7 +87,6 @@ bool FluidSim::Init(const std::string& shaderDir, bool cachedFire) {
             csForces.SetVec3(("u_LogTip" + index).c_str(), wood.tip);
             csForces.SetVec2(("u_LogRadii" + index).c_str(), wood.radius, wood.tipRadius);
         }
-        detail3D = Create3DTexture(128, 128, 128, GL_RGBA16F, GL_REPEAT);
         for (int i = 0; i < 2; ++i) {
             velTex[i] = Create3DTexture(kGridX, kGridY, kGridZ, GL_RGBA16F, GL_CLAMP_TO_EDGE);
             fieldTex[i] = Create3DTexture(kGridX, kGridY, kGridZ, GL_RGBA16F, GL_CLAMP_TO_EDGE);
@@ -71,7 +96,10 @@ bool FluidSim::Init(const std::string& shaderDir, bool cachedFire) {
         divergenceTex = Create3DTexture(kGridX, kGridY, kGridZ, GL_R16F, GL_CLAMP_TO_EDGE);
     }
 
-    noise3D  = Create3DTexture(128, 128, 128, GL_RGBA16F, GL_REPEAT);
+    // Cached smoke only needs RG. Cached flames use curl directly.
+    GLenum noiseFormat = cachedFire ? GL_RG16F : GL_RGBA16F;
+    noise3D  = Create3DTexture(128, 128, 128, noiseFormat, GL_REPEAT);
+    if (!cachedFire) detail3D = Create3DTexture(128, 128, 128, GL_RGBA16F, GL_REPEAT);
     curl3D   = Create3DTexture(64,  64,  64,  GL_RGBA16F, GL_REPEAT);
 
     for (auto& light : lightTex)
@@ -124,17 +152,22 @@ bool FluidSim::Init(const std::string& shaderDir, bool cachedFire) {
 
 void FluidSim::Generate3DNoiseTextures() {
     csNoiseGen.Use();
+    const bool compact = rawFlame != 0;
+    csNoiseGen.SetInt("compact", compact);
+    auto bindNoise = [compact](GLuint tex) {
+        glBindImageTexture(compact ? 1 : 0, tex, 0, GL_TRUE, 0, GL_WRITE_ONLY, compact ? GL_RG16F : GL_RGBA16F);
+    };
 
     // Mode 0: Primary 128^3 Macro/Mid Cauliflower Worley + Filigree 1
     csNoiseGen.SetInt("u_Mode", 0);
     csNoiseGen.SetInt("u_Size", 128);
-    glBindImageTexture(0, noise3D, 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_RGBA16F);
+    bindNoise(noise3D);
     glDispatchCompute(128 / 4, 128 / 4, 128 / 4);
     glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
 
     if (detail3D) {
         csNoiseGen.SetInt("u_Mode", 2);
-        glBindImageTexture(0, detail3D, 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_RGBA16F);
+        bindNoise(detail3D);
         glDispatchCompute(128 / 4, 128 / 4, 128 / 4);
         glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
     }
@@ -187,25 +220,176 @@ void FluidSim::UpdateLighting(const SimParams& p, float time) {
     UpdateFireLights(p);
 }
 
+void FluidSim::BakeFuel(const std::vector<Vertex>& mesh, const HearthMesh& fuel, GLuint atlas) {
+    // One startup readback. Reproduce the repeat/linear sampling of the
+    // material noise so that split faces and bark share land.frag's char mask.
+    glBindTexture(GL_TEXTURE_3D, atlas);
+    GLint n = 0;
+    glGetTexLevelParameteriv(GL_TEXTURE_3D, 0, GL_TEXTURE_WIDTH, &n);
+    std::vector<float> noise(n * n * n * 2);
+    glGetTexImage(GL_TEXTURE_3D, 0, GL_RG, GL_FLOAT, noise.data());
+    auto grainAt = [&](Vec3 p, float offset) {
+        auto texel = [&](float x) {
+            float u = x + offset;
+            return (u - floorf(u)) * n - .5f;
+        };
+        Vec3 q{texel(p.x), texel(p.y), texel(p.z)};
+        int x = int(floorf(q.x)), y = int(floorf(q.y)), z = int(floorf(q.z));
+        auto sample = [&](int i, int j, int k) {
+            return noise[2 * ((((k+n)%n * n + (j+n)%n) * n) + (i+n)%n) + 1];
+        };
+        auto row = [&](int j, int k) {
+            float a = sample(x,j,k);
+            return a + (sample(x+1,j,k) - a) * (q.x-x);
+        };
+        auto plane = [&](int k) {
+            float a = row(y,k);
+            return a + (row(y+1,k) - a) * (q.y-y);
+        };
+        float a = plane(z);
+        return a + (plane(z+1) - a) * (q.z-z);
+    };
+    auto ramp = [](float lo, float hi, float x) {
+        float t = std::clamp((x-lo)/(hi-lo), 0.f, 1.f);
+        return t*t*(3.f - 2.f*t);
+    };
+
+    constexpr int w = fuelWidth, h = fuelHeight;
+    constexpr float dx = 2.4f / w;
+    struct Cell { float solid, source, gas, shell; };
+    std::vector<Cell> cells(w*h*w);
+    auto at = [&](int x, int y, int z) -> Cell& { return cells[(z*h+y)*w+x]; };
+
+    // Sample each triangle at sub-cell spacing. Mark a closed conservative
+    // surface and release gas only on its outward, heat-exposed side.
+    for (size_t i = fuel.coals; i < fuel.end; i += 3) {
+        const Vertex& a = mesh[i];
+        const Vertex& b = mesh[i+1];
+        const Vertex& c = mesh[i+2];
+        bool coal = i < fuel.logs;
+        float span = std::max({Length(a.position-b.position), Length(b.position-c.position),
+                               Length(c.position-a.position)});
+        int steps = std::max(1, int(ceilf(span * 2.5f / dx)));
+        for (int j = 0; j <= steps; ++j)
+        for (int k = 0; k <= steps-j; ++k) {
+            float u = float(j)/steps, v = float(k)/steps, t = 1.f-u-v;
+            Vec3 p = a.position*t + b.position*u + c.position*v;
+            Vec3 normal = Normalize(a.normal*t + b.normal*u + c.normal*v);
+            float r = hypotf(p.x,p.z);
+            float exposed = ramp(.02f,.55f,normal.y) * (1.f-ramp(.43f,.69f,r));
+            float cold = 0.f;
+            if (!coal) {
+                float tint = a.variation*t + b.variation*u + c.variation*v;
+                float facing = Dot(normal, Normalize({-p.x+.0001f,.2601f,-p.z+.0001f}));
+                float soot = grainAt(p*1.34f, tint), grain = grainAt(p*6.7f, -tint);
+                float heat = 1.f-ramp(.13f,1.02f,r+.22f*(soot-.5f));
+                float mask = heat*(.82f+.48f*ramp(-.38f,.57f,facing)) +
+                             .64f*(soot-.5f)+.38f*(grain-.5f)+.14f*tint;
+                // Only the charred face of a log can start a new path. Hot ends
+                // near the apex can vent upwards, cold radial faces cannot.
+                exposed = ramp(-.06f,.48f,facing)*ramp(.36f,.70f,mask)*(1.f-ramp(.56f,.78f,r));
+                float outward = 1.f - ramp(-.42f,-.02f,facing);
+                float outerButt = ramp(.74f,.94f,r) * (1.f - ramp(.26f,.52f,p.y));
+                cold = std::max(outward * (1.f - ramp(.48f,.78f,mask)) * ramp(.46f,.72f,r), outerButt);
+            }
+            Vec3 q = (p + Vec3{1.2f,0,1.2f})/dx - Vec3{.5f,.5f,.5f};
+            int cx = int(roundf(q.x)), cy = int(roundf(q.y)), cz = int(roundf(q.z));
+            for (int z = std::max(0,cz-2); z <= std::min(w-1,cz+2); ++z)
+            for (int y = std::max(0,cy-2); y <= std::min(h-1,cy+2); ++y)
+            for (int x = std::max(0,cx-2); x <= std::min(w-1,cx+2); ++x) {
+                Vec3 d{x-q.x,y-q.y,z-q.z};
+                float d2 = Dot(d,d);
+                if (d2 > 4.41f) continue;
+                Cell& m = at(x,y,z);
+                if (d2 <= .52f) m.solid = 1.f;
+                float side = Dot(d,normal);
+                if (side < 0.f) continue;
+                // Tight outer bark skin (~3 cm) protects front unburned wood without choking base gaps.
+                m.shell = std::max(m.shell,cold*(1.f-ramp(.55f,1.65f,d2)));
+                m.source = std::max(m.source,exposed*ramp(.08f,.60f,side)*(1.f-ramp(1.12f,2.56f,d2)));
+            }
+        }
+    }
+    // Flood the connected air, leaving enclosed wood and coal solid.
+    std::vector<int> queue{0};
+    cells[0].solid = -1.f;
+    for (size_t i = 0; i < queue.size(); ++i) {
+        int id = queue[i], x = id%w, y = (id/w)%h, z = id/(w*h);
+        auto visit = [&](int next) {
+            if (cells[next].solid == 0.f) {
+                cells[next].solid = -1.f;
+                queue.push_back(next);
+            }
+        };
+        if (x>0) visit(id-1);
+        if (x<w-1) visit(id+1);
+        if (y>0) visit(id-w);
+        if (y<h-1) visit(id+w);
+        if (z>0) visit(id-w*h);
+        if (z<w-1) visit(id+w*h);
+    }
+    for (Cell& m : cells) {
+        m.solid = m.solid < 0.f ? 0.f : 1.f;
+        m.source *= (1.f-m.solid)*(1.f-m.shell);
+    }
+
+    // Backtrace one layer at a time towards the *outside* of the pile.
+    // Blend in lateral gas from open neighbors to wrap around blocked vents.
+    for (int y = 1; y < h; ++y)
+    for (int z = 1; z < w-1; ++z)
+    for (int x = 1; x < w-1; ++x) {
+        Cell& m = at(x,y,z);
+        if (m.solid || m.shell >= 1.f) continue;
+        // Follow the inward slope of the split logs, easing into the
+        // nearly vertical column above the crown.
+        float shift = dx * (1.05f - .82f*ramp(.36f,1.05f,y*dx));
+        float sx = (x+.5f-w*.5f)*shift, sz = (z+.5f-w*.5f)*shift;
+        int i = sx < 0 ? -1 : 1, k = sz < 0 ? -1 : 1;
+        float u = std::min(1.f,fabsf(sx)), v = std::min(1.f,fabsf(sz));
+        auto below = [&](int a, int b) { return at(x+a,y-1,z+b).gas; };
+        float incoming = (1.f-v)*((1.f-u)*below(0,0)+u*below(i,0))
+                       + v*((1.f-u)*below(0,k)+u*below(i,k));
+        float edge = std::max({below(i,0),below(-i,0),below(0,k),below(0,-k)});
+        // Gas deflected by a solid can travel along an open side of the log.
+        float blocked = std::max({at(x+i,y-1,z).solid, at(x,y-1,z+k).solid, at(x,y-1,z).solid});
+        float lateral = (.86f + .12f*blocked)*edge;
+        m.gas = std::max(m.source, .989f*std::max(incoming,lateral)*(1.f-m.shell));
+    }
+    glBindTexture(GL_TEXTURE_3D, fuelTex);
+    glTexSubImage3D(GL_TEXTURE_3D, 0, 0, 0, 0, w, h, w, GL_RGBA, GL_FLOAT, cells.data());
+    glBindTexture(GL_TEXTURE_3D, 0);
+}
+
 void FluidSim::UpdateCachedLighting(const SimParams& p, const FireCache& cache, float wind, float fireActivity, float time) {
+    // The cache pass bounds nonempty flame texels for the ray marcher on the GPU.
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, flameBounds);
+    glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(emptyFlameBounds), emptyFlameBounds);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, flameBounds);
+
     const auto min = cache.Min(), max = cache.Max();
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_3D, cache.Current());
-    glActiveTexture(GL_TEXTURE1);
-    glBindTexture(GL_TEXTURE_3D, cache.Next());
+    for (int i = 0; i < 4; ++i) {
+        glActiveTexture(GL_TEXTURE0 + 4 + i);
+        glBindTexture(GL_TEXTURE_3D, cache.Sample(i));
+    }
     glActiveTexture(GL_TEXTURE2);
     glBindTexture(GL_TEXTURE_3D, curl3D);
+    glActiveTexture(GL_TEXTURE0 + 3);
+    glBindTexture(GL_TEXTURE_3D, fuelTex);
     csCachedFire.Use();
     csCachedFire.SetVec3("cacheMin", min);
     csCachedFire.SetVec3("cacheMax", max);
     csCachedFire.SetFloat("blend", cache.Blend());
-    csCachedFire.SetFloat("intensity", p.fireEmission);
     csCachedFire.SetFloat("weatherWind", wind);
     csCachedFire.SetFloat("fireActivity", fireActivity);
     csCachedFire.SetFloat("time", time);
+    float dt = time - previousFlameTime;
+    bool continuous = previousFlameTime >= 0.f && dt > 0.f && dt < .10f && fireActivity > 0.f;
+    csCachedFire.SetVec2("persistence", continuous ? expf(-dt / .035f) : 0.f,
+                                       continuous ? expf(-dt / .012f) : 0.f);
+    previousFlameTime = fireActivity > 0.f ? time : -1.f;
 
     glBindImageTexture(0, GetFieldTex(), 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_R16F);
-    glBindImageTexture(1, flameTex, 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_RGBA16F);
+    glBindImageTexture(1, rawFlame, 0, GL_TRUE, 0, GL_READ_WRITE, GL_R16F);
     csCachedFire.SetInt("emitFlames", 0);
     csCachedFire.SetVec3("volumeMin", boxMin);
     csCachedFire.SetVec3("volumeMax", boxMax);
@@ -215,7 +399,26 @@ void FluidSim::UpdateCachedLighting(const SimParams& p, const FireCache& cache, 
     csCachedFire.SetVec3("volumeMin", FlameMin());
     csCachedFire.SetVec3("volumeMax", FlameMax());
     glDispatchCompute(DivUp(flameWidth, 4), DivUp(flameHeight, 4), DivUp(flameWidth, 4));
-    glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
+    glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT |
+                    GL_SHADER_STORAGE_BARRIER_BIT | bufferUpdateBarrier);
+    csSharpen.Use();
+    csSharpen.SetFloat("power", p.fireEmission * fireActivity);
+    csSharpen.SetVec3("volumeMin", FlameMin());
+    csSharpen.SetVec3("volumeMax", FlameMax());
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_3D, rawFlame);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, sootLut);
+    // The only inter-group dependency is the completed layer immediately
+    // below. A workgroup barrier alone cannot order these image reads.
+    glBindImageTexture(0, flameTex, 0, GL_TRUE, 0, GL_READ_WRITE, GL_RGBA16F);
+    GLint layer = glGetUniformLocation(csSharpen.id, "layer");
+    for (int y = 0; y < flameHeight; ++y) {
+        glUniform1i(layer, y);
+        glDispatchCompute(DivUp(flameWidth, 8), DivUp(flameWidth, 8), 1);
+        glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+    }
+    glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT);
     UpdateFireLights(p);
 }
 
@@ -227,6 +430,7 @@ void FluidSim::UpdateFireLights(const SimParams& p) {
     glActiveTexture(GL_TEXTURE2);
     glBindTexture(GL_TEXTURE_3D, flameTex);
     csFireLights.Use();
+    csFireLights.SetInt("cachedFire", rawFlame != 0);
     csFireLights.SetVec3("flameMin", FlameMin());
     csFireLights.SetVec3("flameMax", FlameMax());
     glBindImageTexture(0, fireLights, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA32F);
@@ -238,6 +442,7 @@ void FluidSim::UpdateFireLights(const SimParams& p) {
     const int lz = DivUp(kLightZ, 4);
 
     csLighting.Use();
+    csLighting.SetInt("cachedFire", rawFlame != 0);
     csLighting.SetIVec3("u_LightGridSize", kLightX, kLightY, kLightZ);
     csLighting.SetFloat("u_SmokeDensity", p.smokeDensity);
     csLighting.SetVec3("fluidMin", boxMin);
@@ -455,8 +660,12 @@ void FluidSim::Destroy() {
     delTex(vorticityTex);
     delTex(divergenceTex);
     delTex(flameTex);
+    delTex(rawFlame);
+    delTex(sootLut);
+    delTex(fuelTex);
     delTex(fireLights);
     delTex(lightSeedTex);
     delTex(smokeOpticalDepth);
+    if (flameBounds) { glDeleteBuffers(1, &flameBounds); flameBounds = 0; }
     if (emberSSBO) { glDeleteBuffers(1, &emberSSBO); emberSSBO = 0; }
 }

@@ -26,6 +26,11 @@ struct HearthLog {
 };
 extern const std::array<HearthLog, 3> hearthCrossLogs;
 
+// Contiguous triangle ranges in the original, unindexed landscape mesh.
+struct HearthMesh {
+    size_t coals, logs, end;
+};
+
 struct RainBasin {
     float x, z, width, depth, angle;
 };
@@ -48,4 +53,4 @@ struct MountainSurface {
 std::vector<Vertex> makeLandscape(size_t& meadowStart, size_t& meadowEnd, const std::filesystem::path& scannedRocks,
                                   const std::filesystem::path& saplings, const std::filesystem::path& matureFirs,
                                   const MountainSurface& surface,
-                                  std::vector<TreeWindRange>& trees);
+                                  std::vector<TreeWindRange>& trees, HearthMesh& fuel);

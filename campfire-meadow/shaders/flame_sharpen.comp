@@ -1,0 +1,108 @@
+#version 430 core
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler3D rawFlame;
+layout(binding = 1) uniform sampler2D sootLut;
+layout(binding = 3) uniform sampler3D fuelField;
+layout(rgba16f, binding = 0) coherent uniform image3D flameField;
+layout(std430, binding = 2) readonly buffer FlameBounds { int bounds[12]; uint energy[9]; };
+uniform vec3 volumeMin, volumeMax;
+uniform int layer;
+uniform float power;
+
+// Broad lobes redistribute excess heat into weaker vents. Keep the
+// upper plume free to lean as one body regardless of the wind direction.
+float heatGain(vec3 p) {
+    float upper = clamp(pow(2120.0 / max(1.0, float(energy[8]) / 1024.0), .32), .88, 1.20);
+    if (p.y >= 1.55) return upper;
+    float a = atan(p.z,p.x) * 1.27323954 + 8.0;
+    int i = int(a);
+    float e = mix(float(energy[i % 8]), float(energy[(i+1) % 8]), smoothstep(.0,1.0,fract(a))) / 1024.0;
+    float local = clamp(pow(345.0 / max(1.0,e), .69), .69, 1.45);
+    local = mix(1.0, local, smoothstep(.10,.25,length(p.xz)));
+    return mix(local, upper, smoothstep(.95,1.55,p.y));
+}
+
+void main() {
+    ivec3 p = ivec3(gl_GlobalInvocationID.x, layer, gl_GlobalInvocationID.y);
+    ivec3 size = imageSize(flameField);
+    if (any(greaterThanEqual(p, size))) return;
+    float f = texelFetch(rawFlame, p, 0).r;
+    if (f <= .0 || layer == 0) {
+        imageStore(flameField, p, vec4(0.0));
+        return;
+    }
+    float lo = f, hi = f, sum = 0.0;
+    const ivec3 up = ivec3(0,1,0);
+    float feed = imageLoad(flameField, p - up).a;
+    for (int i = 0; i < 6; ++i) {
+        ivec3 q = p;
+        q[i / 2] += (i & 1) == 0 ? -1 : 1;
+        q = clamp(q, ivec3(0), size - 1);
+        float n = texelFetch(rawFlame, q, 0).r;
+        lo = min(lo, n);
+        hi = max(hi, n);
+        sum += n;
+        // To turn around a log, gas must first rise into the adjacent
+        // open cell, then cross its face. Never jump a diagonal solid.
+        if (q.y == layer && .90 * n > feed)
+            feed = max(feed, min(.90 * n, imageLoad(flameField, q - up).a));
+    }
+    // Only actual emitting surfaces may start a path. Advected gas and
+    // cache density can shape that path but cannot ignite by themselves.
+    vec3 world = mix(volumeMin, volumeMax, (vec3(p) + .5) / vec3(size));
+    if (world.y < 1.4) {
+        vec4 fuel = textureLod(fuelField, world / vec3(2.4,1.4,2.4) + vec3(.5,0,.5), 0.0);
+        feed = max(feed, smoothstep(.12, .48, fuel.g));
+        // Extend the bright foot into existing gas in the lower crevices.
+        // Stop at the first gap. This affects the requested brightness,
+        // never the permission to ignite, which still comes from below.
+        float wrap = smoothstep(.065, .43, fuel.b) * (1.0 - smoothstep(.48, .79, world.y))
+                   * (1.0 - smoothstep(.18, .70, max(fuel.r, fuel.a)));
+        // Keep the footprint of each outer vent close to its own fuel.
+        wrap *= 1.0 - .65 * smoothstep(.32, .58, length(world.xz)) * (1.0 - fuel.g);
+        if (wrap > .0) {
+            float column = .0, path = 1.0;
+            for (int j = 1; j <= 5; ++j) {
+                float above = texelFetch(rawFlame, p + j * up, 0).r;
+                path = min(path, smoothstep(.01, .18, above));
+                if (path <= .0) break;
+                column = max(column, path * above * (1.0 - .044 * float(j)));
+            }
+            f = max(f, wrap * column);
+            hi = max(hi, f);
+        }
+    }
+    // Keep at least the bridge used above when sharpening. A weak path
+    // cannot suddenly flare back to white higher up the column.
+    float rise = smoothstep(.78, 1.38, world.y);
+    float cooling = .055 * (1.0 - rise) * (1.0 - smoothstep(.47, .50, feed));
+    float limit = feed * (1.0 - cooling) + mix(.11, .32, rise) * smoothstep(.50, .62, feed);
+    float sharp = clamp(f + .62 * (f - sum / 6.0), max(lo,.90*f), hi);
+    // Apply only to the hot part of each sheet, before the path limit.
+    if (max(sharp, f) > .50) {
+        float gain = heatGain(world);
+        sharp = min(sharp + max(sharp - .50, .0) * (gain * gain - 1.0), 1.0);
+        f = min(f + max(f - .50, .0) * (gain * gain - 1.0), 1.0);
+    }
+    // Broaden the warm shoulders of existing sheets in the sloping gaps.
+    // Leave the packed hearth, outer wicks and incandescent cores alone.
+    if (world.y < 1.58) {
+        float r = length(world.xz);
+        float gap = smoothstep(.10, .26, r + .16 * world.y)
+                  * (1.0 - smoothstep(.46, .64, r + .20 * min(world.y, .85)));
+        float fill = .085 * gap * smoothstep(.16, .38, world.y)
+                   * (1.0 - smoothstep(1.04, 1.58, world.y));
+        vec2 sheet = vec2(sharp, f);
+        sheet += fill * smoothstep(.22, .50, sheet) * (1.0 - smoothstep(.59, .85, sheet));
+        sharp = sheet.x;
+        f = sheet.y;
+    }
+    sharp = min(sharp, limit);
+    f = min(f, limit);
+    float heat = smoothstep(.21, .94, f);
+    vec3 rgb = textureLod(sootLut, vec2(.36 + .46 * heat, .5), 0.0).rgb;
+    float source = f * f * smoothstep(.24, .50, f) * power;
+    // Diffuse fill includes broadband radiation from the incandescent fuel.
+    rgb = mix(rgb, rgb.r * vec3(1.0,.69,.44), .28);
+    imageStore(flameField, p, vec4(rgb * (17.3 * source), sharp));
+}

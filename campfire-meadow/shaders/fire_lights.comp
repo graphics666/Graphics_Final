@@ -4,13 +4,14 @@ layout(local_size_x = 64) in;
 layout(binding = 2) uniform sampler3D flameField;
 layout(rgba32f, binding = 0) writeonly uniform image2D fireLights;
 uniform vec3 flameMin, flameMax;
+uniform bool cachedFire;
 
 shared vec4 energy[64];
 shared vec4 moments[64];
 
 void main() {
-    const ivec3 grid = ivec3(24, 32, 24);
-    const int samples = grid.x * grid.y * grid.z;
+    ivec3 grid = cachedFire ? ivec3(32, 40, 32) : ivec3(24, 32, 24);
+    int samples = grid.x * grid.y * grid.z;
     int lobe = int(gl_WorkGroupID.x);
     int lane = int(gl_LocalInvocationIndex);
     vec3 sum = vec3(0.0);

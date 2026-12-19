@@ -65,6 +65,8 @@ struct State {
     bool paused = false, snap = false, drag = false;
     double prevX = 0, prevY = 0;
     float time = 2.7f;
+    float cacheStart = 2.35f;
+    int captureFrames = 1;
     float fireActivity = 1.f;
     int activeControl = HudControls::None;
     bool mouseDown = false;
@@ -1237,9 +1239,8 @@ void run(GLFWwindow* window, State& state, const fs::path& base, const std::stri
         fluidParams.lightBounceIterations = 16;
         for (int frame = 0; frame < 105; ++frame)
             fluid.StepEmbers(fluidParams, 1.f / 45.f, float(frame) / 45.f);
-        fluidTime = 2.35f;
+        fluidTime = state.cacheStart;
         fireCache.Seek(fluidTime);
-        fluid.UpdateCachedLighting(fluidParams, fireCache, environment.wind, state.fireActivity, state.time);
     } else {
         SimParams initial = fluidParams;
         initial.fireIntensity *= state.fireActivity;
@@ -1301,9 +1302,23 @@ void run(GLFWwindow* window, State& state, const fs::path& base, const std::stri
     int total = 0, withoutBlossoms = 0, cachedDirectionalCount = 0;
     {
         std::vector<TreeWindRange> trees;
+        HearthMesh fuel{};
         auto vertices = makeLandscape(meadowStart, meadowEnd, texRock ? scannedRockMesh : fs::path{},
                                       importedSaplings ? saplingMesh : fs::path{},
-                                      importedMature ? matureMesh : fs::path{}, mountain, trees);
+                                      importedMature ? matureMesh : fs::path{}, mountain, trees, fuel);
+        if (cachedFire) {
+            fluid.BakeFuel(vertices, fuel, atlas);
+            // Reconstruct the short thermal history for a still/initial frame
+            // without advancing the camera, weather or spark simulation.
+            for (int i = 6; i > 0 && state.fireActivity > 0.f; --i) {
+                float t = fluidTime - i / 30.f;
+                if (t < 0.f) continue;
+                fireCache.Seek(t);
+                fluid.UpdateCachedLighting(fluidParams, fireCache, environment.wind, state.fireActivity, t);
+            }
+            fireCache.Seek(fluidTime);
+            fluid.UpdateCachedLighting(fluidParams, fireCache, environment.wind, state.fireActivity, fluidTime);
+        }
         static_assert(sizeof(Vertex) == 10 * sizeof(float));
         std::ifstream model(base / "assets/firepit.mesh", std::ios::binary | std::ios::ate);
         auto size = model.tellg();
@@ -1411,20 +1426,23 @@ void run(GLFWwindow* window, State& state, const fs::path& base, const std::stri
         glfwPollEvents();
         double now = glfwGetTime();
         float dt = std::min(float(now - prev), .08f);
+        // Deterministic bursts use the interactive update path at 60 Hz.
+        bool advance = output.empty() || frame > 0;
+        if (!output.empty()) dt = 1.f / 60.f;
         prev = now;
         RenderSize display;
         glfwGetFramebufferSize(window, &display.width, &display.height);
         if (!display.width || !display.height) { glfwWaitEventsTimeout(.1); continue; }
         const auto layout = hudLayout(window, state.contentScale);
         if (interactive) input(window, state, dt, layout);
-        if (output.empty() && !state.paused) state.time += dt;
+        if (advance && !state.paused) state.time += dt;
         // Only the scene targets follow the preset. Keep capture and benchmark sizes deterministic.
         const RenderSize scene = interactive ? renderPresets[state.controls.preset].ForDisplay(display) : display;
         const int w = scene.width, h = scene.height;
         float oldWind = environment.wind;
         Vec3 oldDirection = environment.direction;
         environment = sceneWeather(state.controls, skyMaps);
-        if (output.empty() && !state.paused)
+        if (advance && !state.paused)
             rainDrift += dt * (oldWind + environment.wind) * .5f;
         Vec3 moon = environment.direction;
         float oldFire = state.fireActivity;
@@ -1432,19 +1450,21 @@ void run(GLFWwindow* window, State& state, const fs::path& base, const std::stri
         state.fireActivity = environment.fireTarget + (oldFire - environment.fireTarget) * expf(-rate * dt);
         if (fabsf(state.fireActivity - environment.fireTarget) < .002f)
             state.fireActivity = environment.fireTarget;
-        if (output.empty() && (!state.paused || oldWind != environment.wind || oldFire != state.fireActivity)) {
+        if (advance && (!state.paused || oldWind != environment.wind || oldFire != state.fireActivity)) {
             float simDt = std::min(dt, 1.f / 42.f);
             SimParams frameParams = fluidParams;
             frameParams.wind = {.16f * environment.wind, .0f, .075f * environment.wind};
             frameParams.turbulence = fluidParams.turbulence * (.85f + .15f * environment.wind);
             if (cachedFire) {
                 if (!state.paused && state.fireActivity > 0.f) {
-                    fluidTime += dt;
+                    // Bound the displacement per displayed frame even after
+                    // a slow render. Keep the cache and both curl layers in sync.
+                    fluidTime += std::min(1.42f * dt, .05f);
                     fireCache.Seek(fluidTime);
                     fluid.StepEmbers(frameParams, simDt, fluidTime);
                 }
                 if (state.fireActivity > 0.f || oldFire > 0.f)
-                    fluid.UpdateCachedLighting(fluidParams, fireCache, environment.wind, state.fireActivity, state.time);
+                    fluid.UpdateCachedLighting(fluidParams, fireCache, environment.wind, state.fireActivity, fluidTime);
             } else {
                 frameParams.fireIntensity *= state.fireActivity;
                 frameParams.fireEmission *= state.fireActivity;
@@ -1719,6 +1739,7 @@ void run(GLFWwindow* window, State& state, const fs::path& base, const std::stri
             bindTexture(4, imageArray,    skyLightMaps.id);
             bindTexture(5,  GL_TEXTURE_3D, fluid.noise3D);
             bindTexture(6,  GL_TEXTURE_3D, fluid.GetSmokeOpticalDepth());
+            bindTexture(7,  GL_TEXTURE_3D, fluid.curl3D);
             bindTexture(8,  cubeMap,       shadows);
             bindTexture(9,  GL_TEXTURE_2D, targets.litColor);
             bindTexture(10, GL_TEXTURE_2D, targets.depth);
@@ -1730,19 +1751,13 @@ void run(GLFWwindow* window, State& state, const fs::path& base, const std::stri
             fire.SetVec3("directLight", environment.direct);
             fire.SetVec3("fluidMin", fluid.boxMin);
             fire.SetVec3("fluidMax", fluid.boxMax);
-            fire.SetVec3("flameMin", FluidSim::FlameMin());
-            fire.SetVec3("flameMax", FluidSim::FlameMax());
+            fire.SetVec3("flameMin", fluid.FlameMin());
+            fire.SetVec3("flameMax", fluid.FlameMax());
             if (cachedFire) {
-                // In cached_fire.comp gust stays in [0.46, 1.16]. The plume
-                // narrows inward and the curl is sampled inside the cache bounds.
-                // Pad both grids by a smoke texel for trilinear taps.
-                float top = std::min(fireCache.Max().y, fluid.boxMax.y);
-                float drift = 1.16f * (environment.wind - 1.f) * powf(std::max(top - .16f, 0.f), 1.25f);
-                Vec3 downwind{.090f, 0.f, .044f};
-                Vec3 span = fluid.boxMax - fluid.boxMin;
-                Vec3 pad{span.x / FluidSim::kGridX, span.y / FluidSim::kGridY, span.z / FluidSim::kGridZ};
-                fire.SetVec3("cacheMin", fireCache.Min() + downwind * std::min(drift, 0.f) - pad);
-                fire.SetVec3("cacheMax", fireCache.Max() + downwind * std::max(drift, 0.f) + pad);
+                bindTexture(11, GL_TEXTURE_2D, fluid.GetSootLut());
+                bindTexture(12, GL_TEXTURE_3D, fluid.GetFuelTex());
+                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, fluid.GetFlameBounds());
+                fire.SetFloat("flameIntensity", fluidParams.fireEmission);
             }
             fire.SetFloat("fluidTime", fluidTime);
             fire.SetFloat("fluidSmokeWeight", fluidParams.smokeDensity);
@@ -1843,10 +1858,15 @@ void run(GLFWwindow* window, State& state, const fs::path& base, const std::stri
         if (captureHud) drawHud();
         if (!output.empty() || state.snap) {
             std::string filename = output.empty() ? "campfire-" + std::to_string(GetTickCount64()) + ".png" : output;
+            if (!output.empty() && state.captureFrames > 1) {
+                char suffix[24];
+                std::snprintf(suffix, sizeof(suffix), "-%04d.png", frame);
+                filename = fs::path(output).replace_extension().string() + suffix;
+            }
             if (!capture(filename, display.width, display.height)) throw std::runtime_error("Cannot save " + filename);
             std::cout << "Saved " << filename << " at " << state.cam.eye.x << ", " << state.cam.eye.z << std::endl;
             state.snap = false;
-            if (!output.empty()) break;
+            if (!output.empty() && frame + 1 == state.captureFrames) break;
         }
         if (showHud && !captureHud) drawHud();
 
@@ -1886,12 +1906,57 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "--capture" && i + 1 < argc) output = argv[++i];
+        else if (arg == "--capture-frames" && i + 1 < argc) {
+            const char* text = argv[++i];
+            char* end = nullptr;
+            long count = std::strtol(text, &end, 10);
+            if (end == text || *end || count < 1 || count > 9999) {
+                std::cerr << "--capture-frames expects 1..9999\n";
+                return 2;
+            }
+            state.captureFrames = int(count);
+        }
         else if (arg == "--side") { state.cam.eye = {-3.9f, 1.52f, -4.1f}; state.cam.yaw = .73f; state.cam.pitch = .035f; }
         else if (arg == "--close") { state.cam.eye = {1.75f, 1.02f, -2.85f}; state.cam.yaw = -.54f; state.cam.pitch = -.11f; }
+        else if (arg == "--orbit" && i + 1 < argc) {
+            const char* text = argv[++i];
+            char* end = nullptr;
+            float degrees = std::strtof(text, &end);
+            if (end == text || *end || !std::isfinite(degrees)) {
+                std::cerr << "--orbit expects an angle in degrees\n";
+                return 2;
+            }
+            float yaw = std::fmod(degrees, 360.f) * .01745329252f;
+            state.cam.eye = {-4.25f * sinf(yaw), 1.28f, -4.25f * cosf(yaw)};
+            state.cam.yaw = yaw;
+            state.cam.pitch = .025f;
+            if (i + 1 < argc && argv[i+1][0] != '-') {
+                const char* radius = argv[++i];
+                float distance = std::strtof(radius, &end);
+                if (end == radius || *end || !std::isfinite(distance) || distance < 2.f || distance > 100.f) {
+                    std::cerr << "--orbit distance must be 2..100 metres\n";
+                    return 2;
+                }
+                Vec3& eye = state.cam.eye;
+                eye = {-distance * sinf(yaw), 0.f, -distance * cosf(yaw)};
+                eye.y = groundHeight(eye.x, eye.z) + 1.46f;
+                state.cam.pitch = atan2f(-eye.y, distance);
+            }
+        }
         else if (arg == "--benchmark") bench = true;
         else if (arg == "--procedural-fire") proceduralFire = true;
         else if (arg == "--night") state.controls.dayPhase = 1.f;
         else if (arg == "--capture-ui") captureHud = true;
+        else if (arg == "--fluid-time" && i + 1 < argc) {
+            const char* text = argv[++i];
+            char* end = nullptr;
+            float seconds = std::strtof(text, &end);
+            if (end == text || *end || seconds < 0.f || !std::isfinite(seconds * 120.f)) {
+                std::cerr << "--fluid-time expects non-negative cache time in seconds\n";
+                return 2;
+            }
+            state.cacheStart = seconds;
+        }
         else if ((arg == "--time" || arg == "--weather" || arg == "--season") && i + 1 < argc) {
             char* end = nullptr;
             const char* text = argv[++i];
@@ -1903,10 +1968,14 @@ int main(int argc, char** argv) {
             state.controls.Slider(arg == "--time" ? HudControls::Time :
                                   arg == "--weather" ? HudControls::Weather : HudControls::Season) = value;
         } else {
-            std::cerr << "CampfireMeadow [--time 0..1] [--weather 0..1] [--season 0..1] [--capture output.png] [--capture-ui]"
-                         " [--side | --close] [--benchmark] [--procedural-fire] [--night]\n";
+            std::cerr << "CampfireMeadow [--time 0..1] [--weather 0..1] [--season 0..1] [--capture output.png [--capture-frames N]] [--capture-ui]"
+                         " [--side | --close | --orbit degrees [metres]] [--benchmark] [--procedural-fire | --fluid-time seconds] [--night]\n";
             return 2;
         }
+    }
+    if (state.captureFrames > 1 && (output.empty() || bench)) {
+        std::cerr << "--capture-frames needs --capture and cannot be combined with --benchmark\n";
+        return 2;
     }
     glfwSetErrorCallback([](int, const char* m) { std::cerr << m << '\n'; });
     if (!glfwInit()) return 1;

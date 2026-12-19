@@ -833,6 +833,7 @@ void main() {
 
     // Wind-scoured patches and sheltered drifts. The hot stone ring melts
     // the snow locally. Snow on boughs follows needle clusters, not card edges.
+    float groundSnow = 0.0;
     bool bark = material == 3 || material == 13 || (material >= 19 && material <= 24 && material != 21);
     if (winterCover > .0 && ((material == 0 && radius < 54.) || needles || meadowPlant || material == 26 ||
                               bark || material == 4 || material == 12 || material >= 28)) {
@@ -848,6 +849,7 @@ void main() {
             float depth = winterCover * 1.18 + drift - .26 - thaw;
             float fill = smoothstep(.38, .92, depth);
             snow = fill * melt * smoothstep(.44,.88,geometricNormal.y) * (1.0-smoothstep(34.,54.,radius));
+            groundSnow = snow;
             if (radius < 48.) {
                 vec3 relief = heightNormal(geometricNormal, powder + .16*grain + .028*fine, .061);
                 n = normalize(mix(n, relief, snow*.88));
@@ -903,6 +905,11 @@ void main() {
     float fireDistance2 = dot(dFire, dFire);
     vec3 fireLit = vec3(0.0);
     vec3 groundBounce = vec3(0.0);
+    // At grazing angles the smooth snow surface receives very little
+    // direct light from the low hearth. Compensate on settled snow only,
+    // leaving the bare ring and distant moonlit terrain unchanged.
+    float snowLight = groundSnow * skyWeights.z * hearthGlow *
+                      (1.0 - smoothstep(10.0, 17.0, radius));
     if (fireDistance2 < 1024.0 && (hearthGlow > 0.0 || any(greaterThan(fireEnergy, vec3(0.0))))) {
         float localLight = 1.0 - smoothstep(324.0, 1024.0, fireDistance2);
         float vis = fireDistance2 < 529.0 ? shadowAt(p, geometricNormal) : 1.0;
@@ -917,7 +924,8 @@ void main() {
             float transmission = sss * (.45 * max(dot(-n,l), .0) + .7 * pow(max(dot(v,-l), .0), 4.0));
             fireLit += incident * (diffuseBRDF(base,n,v,l,rough,f0) + vec3(ggxSpec(n,v,l,rough,f0)) + base * transmission / PI);
         }
-        fireLit *= vis;
+        float grazing = radius * radius / (radius * radius + 38.0);
+        fireLit *= vis * (1.0 + 3.6 * grazing * snowLight);
 
         // Keep the ember bed behind the stones as the flame dies down.
         vec3 dEmb = emberPos - p;
@@ -938,6 +946,9 @@ void main() {
 
     float moonVis = 1.0;
     if (dot(directLight, vec3(1.0)) > .035) moonVis = moonVisibility(p, geometricNormal);
+    // A diffuse fraction of the lunar illumination fills the long blue
+    // cast shadow without changing the cubemap visibility of the fire.
+    moonVis = mix(moonVis, .50, .60 * snowLight);
     float moonSpec = ggxSpec(n, v, moonDirection, rough, f0) * (meadowPlant ? .53 : 1.0);
     vec3 diffuseNormal = meadowPlant ? normalize(mix(n, vec3(0.0, 1.0, 0.0), .33)) : n;
     vec3 skyFill = skyIrradiance(diffuseNormal);

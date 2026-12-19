@@ -50,7 +50,7 @@ void FireCache::Open(const std::filesystem::path& path) {
         throw std::runtime_error("Incomplete campfire frame data");
     if (!CreateDecompressor(COMPRESS_ALGORITHM_XPRESS_HUFF, nullptr, &decoder))
         throw std::runtime_error("Cannot initialize campfire frame decompression");
-    unpacked.resize(frameSize);
+    for (auto& sample : ahead) sample.bytes.resize(frameSize);
     glGenTextures(GLsizei(textures.size()), textures.data());
     for (auto texture : textures) {
         glBindTexture(GL_TEXTURE_3D, texture);
@@ -69,40 +69,59 @@ void FireCache::Seek(float seconds) {
     float position = std::fmod(seconds * frameRate, float(count));
     int frame = int(position);
     blend = position - float(frame);
-    if (loaded[1 - currentSlot] == frame) currentSlot = 1 - currentSlot;
-    if (loaded[currentSlot] != frame) Upload(currentSlot, frame);
-    int next = (frame + 1) % count;
-    if (loaded[1 - currentSlot] != next) Upload(1 - currentSlot, next);
-
-    // Both texture uploads have consumed the staging buffer. Decode one
-    // frame ahead while the render thread draws the current pair.
-    if (count > 2 && !prefetch.valid())
-        prefetch = std::async(&FireCache::Decode, this, (next + 1) % count);
+    // Protect resident samples before replacing any slots, including at
+    // wrap-around and on seeks. Upload only newly visible samples.
+    std::array<bool, 4> keep{};
+    for (int j = 0; j < 4; ++j)
+        keep[j] = loaded[j] >= 0 && (loaded[j] + count - frame + 1) % count < 4;
+    for (int i = 0; i < 4; ++i) {
+        int wanted = (frame + count + i - 1) % count;
+        int j = 0;
+        while (j < 4 && loaded[j] != wanted) ++j;
+        if (j == 4) {
+            j = 0;
+            while (keep[j]) ++j;
+            Upload(j, wanted);
+            keep[j] = true;
+        }
+        slots[i] = j;
+    }
+    if (count > 4 && !prefetch.valid())
+        prefetch = std::async(std::launch::async, &FireCache::DecodeAhead, this, (frame + 3) % count, count);
 }
 
-int FireCache::Decode(int frame) {
+// At 30 Hz the faster clock advances one or two cache frames. Keep both
+// ready using one decoder, preserving the second after a one-frame step.
+void FireCache::DecodeAhead(int frame, int count) {
+    int next = (frame + 1) % count;
+    if (ahead[1].frame == frame || ahead[0].frame == next) std::swap(ahead[0], ahead[1]);
+    if (ahead[0].frame != frame) Decode(frame, ahead[0]);
+    if (count > 5 && ahead[1].frame != next) Decode(next, ahead[1]);
+}
+
+void FireCache::Decode(int frame, Decoded& result) {
     packed.resize(size_t(offsets[frame + 1] - offsets[frame]));
     file.clear();
     file.seekg(std::streamoff(offsets[frame]));
     file.read(reinterpret_cast<char*>(packed.data()), std::streamsize(packed.size()));
     SIZE_T bytes = 0;
-    if (!file || !Decompress(decoder, packed.data(), packed.size(), unpacked.data(), unpacked.size(), &bytes) ||
-        bytes != unpacked.size()) return -1;
-    return frame;
+    if (!file || !Decompress(decoder, packed.data(), packed.size(), result.bytes.data(), result.bytes.size(), &bytes) ||
+        bytes != result.bytes.size()) throw std::runtime_error("Cannot decode campfire frame");
+    result.frame = frame;
 }
 
 void FireCache::Upload(int slot, int frame) {
     // Join before accessing the shared decoder or buffers. Seeking or dropping
     // frames can bypass the prediction, in which case decode the exact frame.
-    int ready = prefetch.valid() ? prefetch.get() : -1;
-    if (ready != frame && Decode(frame) != frame)
-        throw std::runtime_error("Cannot decode campfire frame");
+    if (prefetch.valid()) prefetch.get();
+    auto& sample = ahead[ahead[1].frame == frame ? 1 : 0];
+    if (sample.frame != frame) Decode(frame, sample);
 
     glBindTexture(GL_TEXTURE_3D, textures[slot]);
     GLint unpackAlignment = 0;
     glGetIntegerv(GL_UNPACK_ALIGNMENT, &unpackAlignment);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    glTexSubImage3D(GL_TEXTURE_3D, 0, 0, 0, 0, size[0], size[1], size[2], GL_RG, GL_UNSIGNED_BYTE, unpacked.data());
+    glTexSubImage3D(GL_TEXTURE_3D, 0, 0, 0, 0, size[0], size[1], size[2], GL_RG, GL_UNSIGNED_BYTE, sample.bytes.data());
     glPixelStorei(GL_UNPACK_ALIGNMENT, unpackAlignment);
     loaded[slot] = frame;
 }
