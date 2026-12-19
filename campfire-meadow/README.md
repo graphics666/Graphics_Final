@@ -1,6 +1,6 @@
 # 篝火山谷
 
-[浏览 28 张 4K 实机截图](previews/README.md)　·　[林下近景](previews/README.md#林下近景)　·　[操作](#操作)　·　[构建与截图](#构建与截图)　·　[技术架构](../README.md#技术架构)　·　[渲染](#渲染)
+[浏览 40 张 4K 实机截图](previews/README.md)　·　[火焰对照](previews/README.md#火焰大小)　·　[林下近景](previews/README.md#林下近景)　·　[操作](#操作)　·　[构建与截图](#构建与截图)　·　[技术架构](../README.md#技术架构)　·　[渲染](#渲染)
 
 [![同一机位的四季，左上为春，右上为夏，左下为秋，右下为冬](previews/seasons.jpg)](previews/README.md)
 
@@ -22,6 +22,22 @@
 把季节拖到「春」，营地左右两侧和左侧小径旁的三棵阔叶树会开满粉白色的花。把滑杆停在春夏之间稍偏夏的位置，可以看到花瓣随风飘落，绿叶逐渐长满枝头。到「夏」时，树下仍留有一些残花。
 
 把季节拖到「秋」并停一会儿，林缘的树叶会随风翻转落下。继续往冬天拖，树冠逐渐变稀，露出枝干。远处的常绿林和近处的小冷杉会保留针叶。把天气拖到最右端，入冬时雨会逐渐转为雨夹雪和雪。积雪覆盖量由季节决定，晴天也能看到雪景。
+
+### 同一档旺火遇到不同天气
+
+下图固定火焰大小为 `1`，时间为 `0.35`。先看上排的风和雨怎样改变火舌，再看下排。两张图的天气都调到了最右端，季节决定落下来的是雨还是雪。
+
+| 夏季 · 阴天与暴雨 | 夏季降雨与冬季降雪 |
+| :---: | :---: |
+| [![阴天的夏季营地，火苗随风倾斜](previews/thumbs/fire-wind.webp)](previews/4k/fire-wind.webp)<br>**夏季 · 阴天起风** | [![雨幕中火焰变矮，仍有几缕亮焰](previews/thumbs/fire-mist.webp)](previews/4k/fire-mist.webp)<br>**夏季 · 雨中减弱** |
+| [![暴雨浇灭火焰，石圈里露出湿黑的木柴](previews/thumbs/fire-rain.webp)](previews/4k/fire-rain.webp)<br>**夏季 · 暴雨熄火** | [![相同的降水设定下，雪花飘过仍在燃烧的柴堆](previews/thumbs/fire-snow.webp)](previews/4k/fire-snow.webp)<br>**冬季 · 雪中燃烧** |
+
+在本目录运行以下命令，分别拍摄下排两张图。把 `--fire 1` 改为 `--fire 0.5` 可回到默认火势。
+
+```bat
+build\bin\CampfireMeadow.exe --4k --side --time 0.35 --weather 1 --season 0.33 --fire 1 --capture rain.png
+build\bin\CampfireMeadow.exe --4k --side --time 0.35 --weather 1 --season 1 --fire 1 --capture snow.png
+```
 
 ### 从树下到火堆
 
@@ -76,7 +92,7 @@ build\bin\CampfireMeadow.exe --time 1 --weather 1 --capture previews\night-rain.
 build\bin\CampfireMeadow.exe --time .35 --weather 1 --season 1 --capture-ui --capture previews\winter.png
 build\bin\CampfireMeadow.exe --close --capture-ui --capture previews\controls.png
 build\bin\CampfireMeadow.exe --benchmark
-build\bin\CampfireMeadow.exe --4k --close --fire .8 --capture previews\hearth-4k.png
+build\bin\CampfireMeadow.exe --4k --orbit -23 --time 0.48 --season 0.68 --fire 0.85 --capture previews\hearth-4k.png
 build\bin\CampfireMeadow.exe --4k --benchmark
 ```
 
@@ -110,7 +126,7 @@ F12 按窗口最终显示的像素尺寸截图，默认隐藏面板。`--capture
 
 创建地形时，程序沿八个方向采样山脊高度，估算沟谷里能接收到的天光。林下的天光和落针覆盖量取决于周围树冠的大小及重叠程度。两项结果存入地形顶点，树影仍随风和太阳方向更新。近处的碎石、细枝和石圈额外使用屏幕空间接触阴影。
 
-缓存火焰沿木柴堆的斜面收拢，使用随气流向上移动的卷曲噪声扰动火舌。木柴按纹理方向开裂，朝向火心的裂缝更亮。拖动天气滑杆到暴雨时，裂缝的亮度随火势衰减，炭层和灰烬留在表面。
+[火焰近景对比](previews/flame-detail-comparison.jpg)里可以看到暖白的内焰、深橙的外焰和柴缝间的火苗。调整大小时，木柴表面的起燃位置保持固定，火舌的高度、宽度和上方的烟柱随火势变化。木柴按纹理方向开裂，朝向火心的裂缝更亮。拖动天气滑杆到暴雨时，裂缝的亮度随火势衰减，炭层和灰烬留在表面。
 
 五张实拍 HDR 天空负责白天、夕阳、日落余晖、夜晚与阴雨的渐变。夕阳随太阳下降，太阳低于地平线时直射光消退，再由蓝紫色的余晖照亮山谷。漫反射辐照度和按 GGX 粗糙度预过滤的反射跟随天空过渡。可运行 `python tools/bake_sky_reflections.py assets` 重新生成反射层。场景使用 4× MSAA、两级方向光阴影、环境遮蔽、接触阴影和 AgX 映射。太阳或月亮的方向变化时更新两级阴影。近处树木随风摆动时重绘树影，并复用近处地形和其他物体的阴影缓存。 [环境反射的分离积分](https://cdn2.unrealengine.com/Resources/files/2013SiggraphPresentationsNotes-26915738.pdf) · [湿材质的受光](https://graphics.stanford.edu/~henrik/papers/egwr99/)
 

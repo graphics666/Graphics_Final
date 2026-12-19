@@ -1,16 +1,43 @@
 # 篝火山谷 · 4K 实机画廊
 
-[仓库首页](../../README.md)　·　[场景操作与构建](../README.md)　·　[林下近景](#林下近景)　·　[春季](#春季)　·　[夏季](#夏季)　·　[秋季](#秋季)　·　[冬季](#冬季)
+[仓库首页](../../README.md)　·　[场景操作与构建](../README.md)　·　[火焰大小](#火焰大小)　·　[风雨和降雪](#风雨和降雪)　·　[四季火光](#四季火光)　·　[林下近景](#林下近景)　·　[春季](#春季)　·　[夏季](#夏季)　·　[秋季](#秋季)　·　[冬季](#冬季)
 
-这 28 张画面均以 **3840 × 2160** 实时渲染，拍摄时隐藏了控制面板。点击预览可查看原图，也可以打开[四季对照图](seasons.jpg)，从同一机位比较晴天的营地。
+40 张实机截图均以 **3840 × 2160** 渲染，拍摄时隐藏了控制面板。点击缩略图打开 4K 大图，或用[四季对照图](seasons.jpg)比较晴天下的营地。
 
-图下注明了机位和 **时间 / 天气 / 季节**，顺序与右上角滑杆一致。数值从左端的 `0` 到右端的 `1`。例如，在 `campfire-meadow` 目录运行以下命令可从营地看到秋冬之交的雨夹雪。
+图下四个数值依次对应 **时间 / 天气 / 季节 / 火焰大小**，范围均为 `0` 到 `1`。最后一项是滑杆设定，降水会进一步减弱实际火势。标注「营地」的图片使用默认机位，按 **R** 可回到这里。
+
+## 火焰大小
+
+同一堆木柴，同一个秋日黄昏。四次拍摄的镜头、时间、天气、季节和火焰缓存起点都相同。观察柴顶的火舌、石圈内侧的反光和草地上石块的影子。
+
+| 熄灭与小火 | 默认与旺火 |
+| :---: | :---: |
+| [![暮色中没有火光的柴堆和石圈](thumbs/hearth-off.webp)](4k/hearth-off.webp)<br>**熄灭**<br>`0.63 / 0 / 0.68 / 0` | [![火舌在柴堆顶端汇合，石圈内侧被照亮](thumbs/hearth-normal.webp)](4k/hearth-normal.webp)<br>**默认**<br>`0.63 / 0 / 0.68 / 0.5` |
+| [![小股橙色火苗从木柴缝隙间冒出](thumbs/hearth-low.webp)](4k/hearth-low.webp)<br>**小火**<br>`0.63 / 0 / 0.68 / 0.24` | [![火舌升过柴堆上方，暖光照到两侧的草地](thumbs/hearth-high.webp)](4k/hearth-high.webp)<br>**旺火**<br>`0.63 / 0 / 0.68 / 1` |
+
+在 `campfire-meadow` 目录运行以下命令可复拍旺火。只改 `--fire` 为 `0`、`0.24` 或 `0.5`，即可复拍其余三张。
 
 ```bat
-build\bin\CampfireMeadow.exe --time 0.28 --weather 0.89 --season 0.84
+build\bin\CampfireMeadow.exe --4k --orbit -35 --time 0.63 --weather 0 --season 0.68 --fire 1 --capture hearth.png
 ```
 
-标注「营地」的图片使用默认机位，按 **R** 可回到这里。其他画面选用了侧面、近景和低机位。参数决定环境状态，风、火焰、落花和雨雪会继续运动。
+## 风雨和降雪
+
+固定侧面机位 `--side`，火焰大小一直设为 `1`。上排保持夏季，逐渐加大降水。下排只改变季节，比较暴雨和大雪中的柴堆。雨势减弱后，火会逐渐恢复到设定大小。手动拖到 `0` 则保持熄灭。
+
+| 起风与暴雨 | 雨中与雪中 |
+| :---: | :---: |
+| [![阴天的夏季营地，火苗随风倾斜](thumbs/fire-wind.webp)](4k/fire-wind.webp)<br>**夏季 · 阴天起风**<br>`0.35 / 0.54 / 0.33 / 1` | [![雨幕中火焰变矮，仍有几缕亮焰](thumbs/fire-mist.webp)](4k/fire-mist.webp)<br>**夏季 · 雨中减弱**<br>`0.35 / 0.78 / 0.33 / 1` |
+| [![暴雨浇灭火焰，石圈里露出湿黑的木柴](thumbs/fire-rain.webp)](4k/fire-rain.webp)<br>**夏季 · 暴雨熄火**<br>`0.35 / 1 / 0.33 / 1` | [![相同的降水设定下，雪花飘过仍在燃烧的柴堆](thumbs/fire-snow.webp)](4k/fire-snow.webp)<br>**冬季 · 雪中燃烧**<br>`0.35 / 1 / 1 / 1` |
+
+## 四季火光
+
+从花树下的夕照到雪地上的长影，四个机位分别展示火焰轮廓、木柴表面、火星和地面受光。复拍时，把上面命令中的机位参数和四个滑杆值换成图下注明的设置。
+
+| 春花与秋叶 | 夏日与冬夜 |
+| :---: | :---: |
+| [![两棵开满粉白春花的树之间，夕照映亮远山和火堆](thumbs/spring-light.webp)](4k/spring-light.webp)<br>**春 · 花树下的夕照** · `--orbit 0`<br>`0.57 / 0.02 / 0.028 / 0.75` | [![日光下可见炭化木柴的裂纹与石圈上的细小颗粒](thumbs/wood-sun.webp)](4k/wood-sun.webp)<br>**夏 · 日光下的木炭** · `--close`<br>`0.09 / 0 / 0.333333 / 0.31` |
+| [![秋日斜阳从山口照进营地，火星升向橙色树冠](thumbs/autumn-gold.webp)](showcase.jpg)<br>**秋 · 落叶与金色山口** · `--orbit -23`<br>`0.48 / 0 / 0.68 / 0.85` | [![蓝紫暮色笼罩雪谷，篝火把石圈的影子投在雪面上](thumbs/winter-flame.webp)](4k/winter-flame.webp)<br>**冬 · 雪地上的长影** · `--orbit -10`<br>`0.88 / 0.04 / 1 / 0.92` |
 
 ## 林下近景
 
@@ -18,8 +45,8 @@ build\bin\CampfireMeadow.exe --time 0.28 --weather 0.89 --season 0.84
 
 | 营地与林缘 | 换个季节看同一棵树 |
 | :---: | :---: |
-| [![春末的花瓣落在树根、石块和绿草间](thumbs/roots-spring.webp)](4k/roots-spring.webp)<br>**春末落花** · 花树下<br>`0.03 / 0.09 / 0.228` | [![秋日的黄草与树根旁的落叶](thumbs/roots-autumn.webp)](4k/roots-autumn.webp)<br>**秋日落叶** · 花树下<br>`0.08 / 0.10 / 0.695` |
-| [![松根在泥土和苔藓之间分叉](thumbs/roots-summer.webp)](4k/roots-summer.webp)<br>**夏日松根** · 林缘低机位<br>`0.04 / 0.04 / 0.333333` | [![积雪覆盖细根，松树的影子投在雪地上](thumbs/roots-winter.webp)](4k/roots-winter.webp)<br>**冬雪覆根** · 林缘低机位<br>`0.10 / 0 / 1` |
+| [![春末的花瓣落在树根、石块和绿草间](thumbs/roots-spring.webp)](4k/roots-spring.webp)<br>**春末落花** · 花树下<br>`0.03 / 0.09 / 0.228 / 0.5` | [![秋日的黄草与树根旁的落叶](thumbs/roots-autumn.webp)](4k/roots-autumn.webp)<br>**秋日落叶** · 花树下<br>`0.08 / 0.10 / 0.695 / 0.5` |
+| [![松根在泥土和苔藓之间分叉](thumbs/roots-summer.webp)](4k/roots-summer.webp)<br>**夏日松根** · 林缘低机位<br>`0.04 / 0.04 / 0.333333 / 0.5` | [![积雪覆盖细根，松树的影子投在雪地上](thumbs/roots-winter.webp)](4k/roots-winter.webp)<br>**冬雪覆根** · 林缘低机位<br>`0.10 / 0 / 1 / 0.5` |
 
 ## 春季
 
@@ -27,9 +54,9 @@ build\bin\CampfireMeadow.exe --time 0.28 --weather 0.89 --season 0.84
 
 | 春日花树 | 花瓣与光影 |
 | :---: | :---: |
-| [![初春晴天，篝火两侧的粉色与乳白色花树](thumbs/spring.webp)](4k/spring.webp)<br>**晴日花冠** · 营地<br>`0 / 0 / 0` | [![从花树下仰看花蕊和花瓣边缘](thumbs/flowers.webp)](4k/flowers.webp)<br>**枝头五瓣花** · 树下仰视<br>`0.16 / 0.12 / 0.014` |
-| [![花瓣越过新叶，飘到树下的草地上](thumbs/spring-wind.webp)](4k/spring-wind.webp)<br>**阴天落花** · 花树前<br>`0.21 / 0.5 / 0.217` | [![树根、石块和草丛间的粉色落花](thumbs/petals.webp)](4k/petals.webp)<br>**入夏前的花毯** · 树下俯视<br>`0 / 0 / 0.218` |
-| [![篝火背后的花树与远山夕照](thumbs/fire-pink.webp)](4k/fire-pink.webp)<br>**花树与落日** · 火堆右侧<br>`0.515 / 0 / 0.028` | [![月亮升到山口，火光照亮花冠](thumbs/night-blooms.webp)](4k/night-blooms.webp)<br>**月下花影** · 营地<br>`1 / 0 / 0.04` |
+| [![初春晴天，篝火两侧的粉色与乳白色花树](thumbs/spring.webp)](4k/spring.webp)<br>**晴日花冠** · 营地<br>`0 / 0 / 0 / 0.5` | [![从花树下仰看花蕊和花瓣边缘](thumbs/flowers.webp)](4k/flowers.webp)<br>**枝头五瓣花** · 树下仰视<br>`0.16 / 0.12 / 0.014 / 0.5` |
+| [![花瓣越过新叶，飘到树下的草地上](thumbs/spring-wind.webp)](4k/spring-wind.webp)<br>**阴天落花** · 花树前<br>`0.21 / 0.5 / 0.217 / 0.5` | [![树根、石块和草丛间的粉色落花](thumbs/petals.webp)](4k/petals.webp)<br>**入夏前的花毯** · 树下俯视<br>`0 / 0 / 0.218 / 0.5` |
+| [![篝火背后的花树与远山夕照](thumbs/fire-pink.webp)](4k/fire-pink.webp)<br>**花树与落日** · 火堆右侧<br>`0.515 / 0 / 0.028 / 0.5` | [![月亮升到山口，火光照亮花冠](thumbs/night-blooms.webp)](4k/night-blooms.webp)<br>**月下花影** · 营地<br>`1 / 0 / 0.04 / 0.5` |
 
 ## 夏季
 
@@ -37,9 +64,9 @@ build\bin\CampfireMeadow.exe --time 0.28 --weather 0.89 --season 0.84
 
 | 林间与风雨 | 从草地到火堆 |
 | :---: | :---: |
-| [![夏季晴天下浓绿的树冠和草地](thumbs/summer.webp)](4k/summer.webp)<br>**晴日草甸** · 营地<br>`0 / 0 / 0.333333` | [![从草丛低处看山脊、林带和积云](thumbs/meadow.webp)](4k/meadow.webp)<br>**草尖与山脊** · 草地低机位<br>`0.06 / 0.06 / 0.33` |
-| [![暴雨下的湿土、积水和熄灭的柴堆](thumbs/rain.webp)](4k/rain.webp)<br>**暴雨熄火** · 营地<br>`0 / 1 / 0.333333` | [![雨落在水洼上，水面映出树影和天空](thumbs/puddle.webp)](4k/puddle.webp)<br>**雨滴与倒影** · 水洼旁<br>`0 / 0.885 / 0.33` |
-| [![夕阳照亮草甸和林间薄雾](thumbs/summer-sunset.webp)](4k/summer-sunset.webp)<br>**山口日落** · 营地<br>`0.5 / 0 / 0.333333` | [![暮色里火舌和木柴的近景](thumbs/close-fire.webp)](4k/close-fire.webp)<br>**余晖中的炭火** · 火堆近景<br>`0.674 / 0 / 0.33` |
+| [![夏季晴天下浓绿的树冠和草地](thumbs/summer.webp)](4k/summer.webp)<br>**晴日草甸** · 营地<br>`0 / 0 / 0.333333 / 0.5` | [![从草丛低处看山脊、林带和积云](thumbs/meadow.webp)](4k/meadow.webp)<br>**草尖与山脊** · 草地低机位<br>`0.06 / 0.06 / 0.33 / 0.5` |
+| [![暴雨下的湿土、积水和熄灭的柴堆](thumbs/rain.webp)](4k/rain.webp)<br>**暴雨熄火** · 营地<br>`0 / 1 / 0.333333 / 0.5` | [![雨落在水洼上，水面映出树影和天空](thumbs/puddle.webp)](4k/puddle.webp)<br>**雨滴与倒影** · 水洼旁<br>`0 / 0.885 / 0.33 / 0.5` |
+| [![夕阳照亮草甸和林间薄雾](thumbs/summer-sunset.webp)](4k/summer-sunset.webp)<br>**山口日落** · 营地<br>`0.5 / 0 / 0.333333 / 0.5` | [![暮色里火舌和木柴的近景](thumbs/close-fire.webp)](4k/close-fire.webp)<br>**余晖中的炭火** · 火堆近景<br>`0.674 / 0 / 0.33 / 0.5` |
 
 ## 秋季
 
@@ -47,9 +74,9 @@ build\bin\CampfireMeadow.exe --time 0.28 --weather 0.89 --season 0.84
 
 | 从草坡到林缘 | 落叶与火光 |
 | :---: | :---: |
-| [![晴日的金黄草坡和橙色树冠](thumbs/autumn.webp)](4k/autumn.webp)<br>**金色草坡** · 营地<br>`0 / 0 / 0.666667` | [![侧光穿过秋树，落叶在枝头和草坡间飘动](thumbs/autumn-tree.webp)](4k/autumn-tree.webp)<br>**斜阳落叶** · 左侧林缘<br>`0.27 / 0.15 / 0.666667` |
-| [![阴天的阵风吹动树冠，落叶掠过山前](thumbs/leaf-wind.webp)](4k/leaf-wind.webp)<br>**风过秋林** · 左侧林缘<br>`0.03 / 0.52 / 0.666667` | [![草叶间的浅水映出秋色，细雨中篝火仍在燃烧](thumbs/reflections.webp)](4k/reflections.webp)<br>**秋雨未歇** · 水洼旁<br>`0.4 / 0.78 / 0.68` |
-| [![落日穿过山口，金红树冠和篝火相映](thumbs/autumn-glow.webp)](showcase.jpg)<br>**秋日夕照** · 营地<br>`0.48 / 0 / 0.71` | [![夜色里被火光照亮的飘叶、柴堆和草尖](thumbs/close-night.webp)](4k/close-night.webp)<br>**夜火与落叶** · 火堆近景<br>`0.98 / 0.04 / 0.7` |
+| [![晴日的金黄草坡和橙色树冠](thumbs/autumn.webp)](4k/autumn.webp)<br>**金色草坡** · 营地<br>`0 / 0 / 0.666667 / 0.5` | [![侧光穿过秋树，落叶在枝头和草坡间飘动](thumbs/autumn-tree.webp)](4k/autumn-tree.webp)<br>**斜阳落叶** · 左侧林缘<br>`0.27 / 0.15 / 0.666667 / 0.5` |
+| [![阴天的阵风吹动树冠，落叶掠过山前](thumbs/leaf-wind.webp)](4k/leaf-wind.webp)<br>**风过秋林** · 左侧林缘<br>`0.03 / 0.52 / 0.666667 / 0.5` | [![草叶间的浅水映出秋色，细雨中篝火仍在燃烧](thumbs/reflections.webp)](4k/reflections.webp)<br>**秋雨未歇** · 水洼旁<br>`0.4 / 0.78 / 0.68 / 0.5` |
+| [![落日穿过山口，金红树冠和篝火相映](thumbs/autumn-glow.webp)](4k/autumn-glow.webp)<br>**秋日夕照** · 营地<br>`0.48 / 0 / 0.71 / 0.5` | [![夜色里被火光照亮的飘叶、柴堆和草尖](thumbs/close-night.webp)](4k/close-night.webp)<br>**夜火与落叶** · 火堆近景<br>`0.98 / 0.04 / 0.7 / 0.5` |
 
 ## 冬季
 
@@ -57,8 +84,8 @@ build\bin\CampfireMeadow.exe --time 0.28 --weather 0.89 --season 0.84
 
 | 从薄雪到暮色 | 雨雪与月光 |
 | :---: | :---: |
-| [![秋冬之交的斑驳积雪、稀疏树冠与晚霞](thumbs/snowline.webp)](4k/snowline.webp)<br>**初雪余晖** · 营地<br>`0.4 / 0 / 0.816` | [![雨雪交替中的湿草与残叶](thumbs/sleet.webp)](4k/sleet.webp)<br>**雨夹雪** · 营地<br>`0.28 / 0.89 / 0.84` |
-| [![白雪覆盖山谷，篝火周围露出融雪的泥土](thumbs/winter.webp)](4k/winter.webp)<br>**雪后放晴** · 营地<br>`0 / 0 / 1` | [![漫天雪花和火堆后的林地](thumbs/flurries.webp)](4k/flurries.webp)<br>**暮雪山林** · 火堆左侧<br>`0.54 / 0.99 / 1` |
-| [![夕阳为雪地和山脊染上暖色](thumbs/winter-glow.webp)](4k/winter-glow.webp)<br>**雪地夕照** · 营地<br>`0.475 / 0 / 0.97` | [![山口的月亮、冷蓝雪地与暖色篝火](thumbs/moon.webp)](4k/moon.webp)<br>**雪谷月夜** · 营地<br>`1 / 0 / 1` |
+| [![秋冬之交的斑驳积雪、稀疏树冠与晚霞](thumbs/snowline.webp)](4k/snowline.webp)<br>**初雪余晖** · 营地<br>`0.4 / 0 / 0.816 / 0.5` | [![雨雪交替中的湿草与残叶](thumbs/sleet.webp)](4k/sleet.webp)<br>**雨夹雪** · 营地<br>`0.28 / 0.89 / 0.84 / 0.5` |
+| [![白雪覆盖山谷，篝火周围露出融雪的泥土](thumbs/winter.webp)](4k/winter.webp)<br>**雪后放晴** · 营地<br>`0 / 0 / 1 / 0.5` | [![漫天雪花和火堆后的林地](thumbs/flurries.webp)](4k/flurries.webp)<br>**暮雪山林** · 火堆左侧<br>`0.54 / 0.99 / 1 / 0.5` |
+| [![夕阳为雪地和山脊染上暖色](thumbs/winter-glow.webp)](4k/winter-glow.webp)<br>**雪地夕照** · 营地<br>`0.475 / 0 / 0.97 / 0.5` | [![山口的月亮、冷蓝雪地与暖色篝火](thumbs/moon.webp)](4k/moon.webp)<br>**雪谷月夜** · 营地<br>`1 / 0 / 1 / 0.5` |
 
 [回到画廊顶部](README.md)　·　[查看渲染实现](../README.md#渲染)

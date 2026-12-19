@@ -1,10 +1,21 @@
 # Graphics Final · 篝火山谷
 
-[![秋天的山谷，阳光从山口照进营地，红叶和篝火映在一起](campfire-meadow/previews/showcase.jpg)](campfire-meadow/previews/showcase.jpg)
+[![秋日斜阳从山口照进营地，火星升向橙色树冠](campfire-meadow/previews/showcase.jpg)](campfire-meadow/previews/showcase.jpg)
 
-**[浏览 28 张 4K 实机截图](campfire-meadow/previews/README.md)**　·　[操作与渲染说明](campfire-meadow/README.md)　·　[技术架构](#技术架构)　·　[本地构建](#本地构建)　·　[Windows 构建与下载](https://github.com/graphics666/Graphics_Final/actions/workflows/windows.yml)
+**[浏览 40 张 4K 实机截图](campfire-meadow/previews/README.md)**　·　[操作与渲染说明](campfire-meadow/README.md)　·　[技术架构](#技术架构)　·　[本地构建](#本地构建)　·　[Windows 构建与下载](https://github.com/graphics666/Graphics_Final/actions/workflows/windows.yml)
 
 篝火山谷是一个用 C++ 和 OpenGL 4.3 实时渲染的山地营地。右上角的四个滑杆分别控制**时间、天气、季节和火焰大小**。可以停在两个刻度之间，也可以按空格暂停动画，单独改变其中一项，观察光影、植被和地表的变化。
+
+## 从熄灭到旺火
+
+这四张图拍自同一个机位，时间固定在秋日黄昏，只改变「火焰大小」。小火从柴缝里冒出，火势增大后，几股火舌在柴堆上方汇合。对照石圈两侧的草地，还能看到火光照亮的范围逐渐扩大。点击图片可查看 4K 原图。
+
+| 熄灭与小火 | 默认与旺火 |
+| :---: | :---: |
+| [![暮色中没有火光的柴堆和石圈](campfire-meadow/previews/thumbs/hearth-off.webp)](campfire-meadow/previews/4k/hearth-off.webp)<br>**熄灭** · `--fire 0` | [![火舌在柴堆顶端汇合，石圈内侧被照亮](campfire-meadow/previews/thumbs/hearth-normal.webp)](campfire-meadow/previews/4k/hearth-normal.webp)<br>**默认** · `--fire 0.5` |
+| [![小股橙色火苗从木柴缝隙间冒出](campfire-meadow/previews/thumbs/hearth-low.webp)](campfire-meadow/previews/4k/hearth-low.webp)<br>**小火** · `--fire 0.24` | [![火舌升过柴堆上方，暖光照到两侧的草地](campfire-meadow/previews/thumbs/hearth-high.webp)](campfire-meadow/previews/4k/hearth-high.webp)<br>**旺火** · `--fire 1` |
+
+滑块圆点保留你的设定，橙色亮条显示实际火势。[同样设为旺火](campfire-meadow/previews/README.md#风雨和降雪)，夏天的暴雨会浇灭篝火，冬天的雪地里仍能看到火苗。也可以直接看[四季火光](campfire-meadow/previews/README.md#四季火光)或[复拍这组画面](campfire-meadow/previews/README.md#火焰大小)。
 
 ## 同一座山谷的四季
 
@@ -23,7 +34,7 @@
 | :---: | :---: |
 | [![松树基部向外展开，粗根分叉后没入泥土](campfire-meadow/previews/thumbs/roots-summer.webp)](campfire-meadow/previews/4k/roots-summer.webp) | [![相同机位的雪地，树干旁仍露出几段粗根](campfire-meadow/previews/thumbs/roots-winter.webp)](campfire-meadow/previews/4k/roots-winter.webp) |
 
-[林下近景](campfire-meadow/previews/README.md#林下近景)还记录了营地左侧花树下的春末落花与秋日落叶。[完整画廊](campfire-meadow/previews/README.md)列出了每张图的机位和时间、天气、季节设置。
+[林下近景](campfire-meadow/previews/README.md#林下近景)还记录了营地左侧花树下的春末落花与秋日落叶。[完整画廊](campfire-meadow/previews/README.md)列出了每张图的机位与四个滑杆的设置。
 
 ## 快速上手
 
@@ -54,7 +65,7 @@
 | --- | --- | --- |
 | 1. 更新环境 | 将时间、天气、季节转换成日月方向、风力、雨雪比例、花期和落叶量。根据设定的火焰大小和降水情况计算目标火势。计算着色器更新火焰、火星和雨滴落点。 | [主循环与 `sceneWeather`](campfire-meadow/src/main.cpp) · [雨滴落点](campfire-meadow/shaders/rain_impacts.comp) |
 | 2. 阴影与反射 | 按需更新日光和月光的阴影，复用启动时生成的篝火六面深度贴图。水洼可见时，用镜像相机以半分辨率重绘反射区域。 | [阴影深度](campfire-meadow/shaders/depth.frag) · [水面反射](campfire-meadow/shaders/puddle.frag) |
-| 3. 场景绘制 | 在带 4× MSAA 的 HDR 缓冲区绘制天空、地形、植被和水面。材质结合 GGX 微表面高光、天空环境光与局部火光。 | [顶点变换](campfire-meadow/shaders/land.vert) · [材质与光照](campfire-meadow/shaders/land.frag) |
+| 3. 场景绘制 | 先预绘制不透明物体的深度，再在 4× MSAA 的 HDR 缓冲区绘制场景。4K 下为近处的岩石、木柴、树皮和叶片增加细节。 | [顶点变换](campfire-meadow/shaders/land.vert) · [材质与光照](campfire-meadow/shaders/land.frag) |
 | 4. 大气与动效 | 结合场景深度计算环境遮蔽、山雾和体积火焰，再用实例化绘制批量渲染火星、雨滴、溅水和雪花。 | [大气散射](campfire-meadow/shaders/atmosphere.frag) · [火焰与烟雾](campfire-meadow/shaders/fire.frag) |
 | 5. 后处理与界面 | 五级 Bloom 生成光晕，AgX 色调映射将 HDR 画面转换到显示范围。最后按窗口原生像素绘制面板，切换场景分辨率时文字仍然清晰。 | [最终合成](campfire-meadow/shaders/finish.frag) · [控制面板](campfire-meadow/src/weather_hud.cpp) |
 
@@ -68,7 +79,7 @@
 
 ### 篝火的两种计算方式
 
-- **默认模式**　[火焰缓存](campfire-meadow/src/fire_cache.cpp)解码预计算的相邻两帧三维体积数据。[计算着色器](campfire-meadow/shaders/cached_fire.comp)在两帧之间插值，加入风力扰动，生成烟雾密度和火焰发光场。GPU 从发光场提取火光的位置和颜色，让周围的木柴与岩石随火苗明暗变化。
+- **默认模式**　[火焰缓存](campfire-meadow/src/fire_cache.cpp)提供相邻四帧的三维数据。[计算着色器](campfire-meadow/shaders/cached_fire.comp)沿上升气流插值，结合风和当前火势调整烟柱与火舌。[燃烧通路检查](campfire-meadow/shaders/flame_sharpen.comp)从炭床和木柴表面逐层向上推进，让火焰沿着柴缝生长。[火光计算](campfire-meadow/shaders/fire_lights.comp)从发光体积中提取光源位置和能量，照亮石圈与地面。
 - **实时流体模式**　启动时加上 `--procedural-fire`。[GPU 流体求解器](campfire-meadow/src/fluid_sim.cpp)在三维网格上计算平流、燃烧、浮力与涡量，再用 Jacobi 迭代求解压力并修正速度场。
 
 两种模式都通过[光线步进（Ray Marching）](campfire-meadow/shaders/fire.frag)绘制火焰。着色器沿相机视线穿过体积，逐步累积火焰发光、烟雾散射与透射率，并用场景深度处理前方岩石和木柴的遮挡。
