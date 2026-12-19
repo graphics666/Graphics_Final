@@ -12,7 +12,7 @@ shared uint groupEnergy[9];
 uniform vec3 cacheMin, cacheMax, volumeMin, volumeMax;
 uniform float blend;
 uniform vec2 persistence;
-uniform float weatherWind, fireActivity, time;
+uniform float weatherWind, fireActivity, plumeScale, time;
 uniform bool emitFlames;
 
 bool insideCache(vec3 uv) {
@@ -83,6 +83,11 @@ vec3 domain(vec3 p, float phase, float travel, vec3 seed) {
 float sampleCache(vec3 world) {
     if (fireActivity <= 0.0) return 0.0;
     float h = world.y;
+    // Stretch the rising gas above the ember bed, leaving fuel, obstacles
+    // and wind in world space. Smoke follows the same cache coordinates.
+    float anchor = .16 + .57 * smoothstep(1., 1.3, plumeScale);
+    float sourceH = h + max(h - anchor, 0.) * (1. / plumeScale - 1.);
+    float spread = 1. + .38 * (plumeScale - 1.) * smoothstep(.18, 1.2, h);
     // Bend gradually across layers so a gust cannot tear the hot core
     // away from the stationary vents before it clears the logs.
     float gust = .81 + .15 * sin(2.4 * time - h * 1.5) + .09 * sin(4.0 * time - h * 2.2);
@@ -93,19 +98,21 @@ float sampleCache(vec3 world) {
 
     // The shared cache mapping keeps smoke aligned with the rising column.
     float gather = .95 + .18 * smoothstep(.20, 1.15, h) + .14 * smoothstep(1.15, 2.55, h);
-    vec3 pos = vec3(p.x * gather, h - .46 * max(h - .16, 0.0), p.z * gather);
+    gather /= spread;
+    vec3 pos = vec3(p.x * gather, sourceH - .46 * max(sourceH - .16, 0.0), p.z * gather);
     if (!emitFlames) {
-        if (h <= .9) return 0.0;
-        pos.y += .48 * max(0.0, h - 2.6);
+        if (sourceH <= .9) return 0.0;
+        pos.y += .48 * max(0.0, sourceH - 2.6);
         vec3 uv = (pos - cacheMin) / (cacheMax - cacheMin);
         if (!insideCache(uv)) return 0.0;
         vec4 smoke = vec4(textureLod(frames[0], uv, 0.0).r, textureLod(frames[1], uv, 0.0).r,
                           textureLod(frames[2], uv, 0.0).r, textureLod(frames[3], uv, 0.0).r);
-        return dot(weights, smoke * smoke) * 1.65 * fireActivity * smoothstep(.9, 1.75, h);
+        return dot(weights, smoke * smoke) * 1.65 * fireActivity * smoothstep(.9, 1.75, sourceH);
     }
 
     float width = .61 - .27 * smoothstep(.15,.96,h) - .08 * smoothstep(1.32,2.80,h);
-    if (h < .05 || h >= 3.04 || radius >= width + .18) return 0.0;
+    width *= spread;
+    if (h < .05 || sourceH >= 3.04 || radius >= width + .18) return 0.0;
     // The obstacle and cold bark never advect. RGBA = solid, pyrolysis,
     // gas connected to the bed, cold exterior. Gas is only defined below 1.4 m.
     vec4 fuel = vec4(0.0);
@@ -183,9 +190,12 @@ float sampleCache(vec3 world) {
     // Shape the shoulders along the tepee, not a cylinder over the
     // perimeter. Above the wood the flow follows the wind again.
     float support = openAir * smoothstep(.04, .12, h) * (1.0 - smoothstep(width, width + .18, radius));
-    support *= 1.0 - smoothstep(2.18, 3.04, h);
+    support *= 1.0 - smoothstep(2.18, 3.04, sourceH);
     support *= 1.0 - .32 * enclosed * (1.0 - .65 * fuel.g);
-    return min(1.0, flame) * support;
+    // More fuel keeps a tall sheet fed along its path. Small fires
+    // recede into the gaps instead of retaining a full-height white core.
+    float feed = 1. + .38 * (fireActivity - 1.);
+    return min(1.0, flame * feed) * support;
 }
 
 void main() {

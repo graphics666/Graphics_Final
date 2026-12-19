@@ -25,6 +25,7 @@ layout(binding=14) uniform sampler2DArray floorNormal;
 layout(binding=15) uniform sampler2D fireLights;
 
 uniform vec3 eye,moonDirection;
+uniform bool fineDetail;
 uniform float clockTime;
 uniform vec3 skyWeights, skyAngles, directLight, shadowDirection;
 uniform vec3 duskSky, stormTint, sunDirection;
@@ -275,6 +276,7 @@ void main() {
     vec3 geometricNormal = n;
     vec3 toEye = eye - p;
     vec3 v = normalize(toEye);
+    float closeDetail = fineDetail ? 1.0 - smoothstep(1.7, 5.6, length(toEye)) : 0.0;
     bool meadowPlant = material == 1 || material == 8 || material == 27 || (material >= 15 && material <= 17);
     bool foliage = meadowPlant || material == 2 || material == 14 || material == 18 || material == 21 ||
                    material == 26 || material == 31 || material == 32 || material == 35 || material == 36;
@@ -468,6 +470,13 @@ void main() {
         vec3 centre = mix(vec3(.54,.025,.105),vec3(.98,.29,.28),cream);
         float veins = sin(28.*a + 2.1*sin(5.*a) + 1.9*r);
         base = mix(centre,edge,smoothstep(.025,.69,r)) * (.93+.06*veins+.07*cos(6.*x));
+        if (closeDetail > 0.) {
+            // Thin radial folds fan out from the petal throat.
+            float phase = 73.*a + 3.*veins + 5.*r;
+            float folds = closeDetail * (1.-smoothstep(.65,2.4,fwidth(phase))) * sin(phase);
+            base *= 1. + .041*folds;
+            n = heightNormal(n, folds, .000027);
+        }
         if (material == 35) {
             float filament = abs(fract(a*2.52+.5)-.5);
             float end = .235 + .052*sin(15.*a+44.*tint);
@@ -514,6 +523,10 @@ void main() {
             ao = material == 33 ? .67 : .84;
         }
         rough = mix(.84, .69, pigment);
+        if (closeDetail > 0.) {
+            float veinRelief = (.65*rib + .35*twigs) * (1.-smoothstep(.09,.35,fwidth(veins)));
+            n = heightNormal(n, veinRelief, .00055*closeDetail);
+        }
         sss = material == 31 || material == 32 ? .38 : .16;
     } else if (material == 1 || material == 8 || material == 15) {
         vec3 deepGreen = vec3(.042, .096, .032);
@@ -540,6 +553,11 @@ void main() {
         float midrib = (texcoord.x - .5) * (material == 15 ? 23.0 : 14.0);
         float rib = exp(-midrib * midrib);
         float lengthFiber = sin(texcoord.x * 43.0 + .7 * sin(6.0 * h));
+        if (closeDetail > 0.) {
+            // Fade narrow ribs before they become subpixel on distant blades.
+            float resolved = 1. - smoothstep(.023, .083, fwidth(texcoord.x));
+            n = heightNormal(n, rib + .19*lengthFiber, .00016*resolved*closeDetail);
+        }
         base *= .92 + .08 * rib + .036 * lengthFiber;
         vec3 bladeSide = cross(n, vec3(0,1,0));
         bladeSide *= inversesqrt(max(dot(bladeSide, bladeSide), .001));
@@ -773,6 +791,19 @@ void main() {
             n = normalize(mix(n, heightNormal(n, grain - crack, .0032), crust));
         }
         rough = mix(rough, .95, charMask);
+        if (closeDetail > 0.) {
+            // Follow the split grain along each log, but keep the pores
+            // isotropic on cut ends. Preserve the existing emissive cracks.
+            vec2 scale = material == 6 ? vec2(15.) : vec2(38., 12.);
+            vec2 fibre = texture(noiseAtlas, vec3(texcoord*scale, tint + .37)).rg;
+            float pits = 1. - smoothstep(.08, .38, fibre.r);
+            float relief = (fibre.g - .5) - .55*pits;
+            vec2 uv = texcoord * (material == 6 ? vec2(.37) : vec2(.81, .59));
+            float splinters = texture(barkMap, uv).g - texture(barkMap, uv, 3.).g;
+            float checks = smoothstep(.49, .85, fibre.r) * (1.-smoothstep(.26, .55, fibre.g));
+            base *= 1. + closeDetail * (.39*relief + 2.2*splinters + .046 - .29*checks);
+            n = heightNormal(n, relief + 1.9*splinters - .33*checks, .00056*closeDetail);
+        }
     }
 
     // Project the same bark across the bole and collar, including the
@@ -810,6 +841,23 @@ void main() {
         f0 = mix(f0, .028, blend);
         rough = mix(rough, .91, blend);
     }
+    if (closeDetail > 0. && (material == 4 || material == 9 || material == 12 || material == 29)) {
+        // World-space mineral grain across scan UV seams. Use a second,
+        // finer scale on boulders that already have a rock normal map.
+        vec3 weights = pow(abs(geometricNormal), vec3(4.));
+        weights /= max(.001, dot(weights, vec3(1.)));
+        vec3 q = p * (material == 9 ? 2.45 : 3.8);
+        // Centre on the linear green channel mean to keep the stone albedo.
+        const float meanGreen = .145;
+        float grit = cliffAlbedo(q, weights).g - meanGreen;
+        // A second scale avoids a regular lattice on the large hearth stones.
+        float chips = cliffAlbedo(p * 1.13 + .37, weights).g - meanGreen;
+        base *= 1. + closeDetail * (2.05*grit + 1.37*chips);
+        rough = clamp(rough - .34*grit*closeDetail, .35, 1.);
+        n = triplanarNormal(cliffNormal, q, n, weights, .52*closeDetail);
+        n = heightNormal(n, chips + .5*grit, .00165*closeDetail);
+    }
+
     bool needles = material == 2 || material == 14 || material == 18 || material == 21;
     if (needles) {
         // New shoots are lighter than older boughs.
@@ -831,10 +879,22 @@ void main() {
         base *= 1.0 + autumn * vec3(.42,.03,-.20) - spring * vec3(.40,.15,.27);
     }
 
+    bool bark = material == 3 || material == 13 || (material >= 19 && material <= 24 && material != 21);
+    if (closeDetail > 0. && (bark || material == 30)) {
+        // Continuous bark fissures across trunk and root meshes. Subtract
+        // the broader grain to retain the scan's colour and moss pattern.
+        vec3 q = p * vec3(3.2, 1.45, 3.2);
+        vec3 w = geometricNormal * geometricNormal;
+        float grain = dot(w, vec3(texture(barkMap, q.zy).g - texture(barkMap, q.zy, 3.).g,
+                                  texture(barkMap, q.xz).g - texture(barkMap, q.xz, 3.).g,
+                                  texture(barkMap, q.xy).g - texture(barkMap, q.xy, 3.).g));
+        base *= 1. + closeDetail * 1.55 * grain;
+        n = heightNormal(n, grain, .00165*closeDetail);
+    }
+
     // Wind-scoured patches and sheltered drifts. The hot stone ring melts
     // the snow locally. Snow on boughs follows needle clusters, not card edges.
     float groundSnow = 0.0;
-    bool bark = material == 3 || material == 13 || (material >= 19 && material <= 24 && material != 21);
     if (winterCover > .0 && ((material == 0 && radius < 54.) || needles || meadowPlant || material == 26 ||
                               bark || material == 4 || material == 12 || material >= 28)) {
         float snow = 0.0;

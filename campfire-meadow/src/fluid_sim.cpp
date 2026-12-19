@@ -381,6 +381,11 @@ void FluidSim::UpdateCachedLighting(const SimParams& p, const FireCache& cache, 
     csCachedFire.SetFloat("blend", cache.Blend());
     csCachedFire.SetFloat("weatherWind", wind);
     csCachedFire.SetFloat("fireActivity", fireActivity);
+    // Expand the ray-march and light integration bounds for tall flames.
+    // Small fires keep the original grid around the fuel and the wood.
+    const float plumeScale = 1.f + .76f * (fireActivity - 1.f);
+    cachedTop = 3.12f * (plumeScale > 1.f ? plumeScale : 1.f);
+    csCachedFire.SetFloat("plumeScale", plumeScale);
     csCachedFire.SetFloat("time", time);
     float dt = time - previousFlameTime;
     bool continuous = previousFlameTime >= 0.f && dt > 0.f && dt < .10f && fireActivity > 0.f;

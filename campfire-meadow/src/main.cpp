@@ -33,6 +33,7 @@ constexpr float nearZ = .055f, farZ = 285.f, focal = 1.93f;
 // Half-resolution aerial perspective keeps mountain silhouettes and smoke
 // edges stable while still avoiding a full-resolution volumetric pass.
 constexpr int atmosphereReduction = 2;
+constexpr int uhdPreset = 2;
 constexpr int defaultWindowWidth = 1600, defaultWindowHeight = 900;
 
 struct Camera {
@@ -112,7 +113,10 @@ void onKey(GLFWwindow* w, int key, int, int action, int) {
                 controls.preset = std::clamp(controls.preset + step, 0, int(renderPresets.size()) - 1);
         } else {
             float& value = controls.Slider(controls.focus);
-            value = std::clamp(value + step * .035f, 0.f, 1.f);
+            if (controls.focus == HudControls::Fire)
+                value = std::clamp((std::round(value * 40.f) + step) / 40.f, 0.f, 1.f);
+            else
+                value = std::clamp(value + step * .035f, 0.f, 1.f);
         }
     }
     if (action != GLFW_PRESS) return;
@@ -132,9 +136,10 @@ void pointerInput(State& s, const WeatherHudLayout& layout, double x, double y, 
         s.activeControl = controls.focus = layout.ControlAt(x, y);
         if (controls.hoveredPreset >= 0) controls.preset = controls.hoveredPreset;
     }
-    if (drag && s.activeControl >= HudControls::Time && s.activeControl <= HudControls::Season) {
+    if (drag && s.activeControl >= HudControls::Time && s.activeControl < HudControls::Resolution) {
         float& value = controls.Slider(s.activeControl);
         value = layout.ValueAt(x);
+        if (s.activeControl == HudControls::Fire && fabsf(value - .5f) < .014f) value = .5f;
     } else if (drag && s.drag) {
         const float sensitivity = .003f / s.contentScale;
         s.cam.yaw += float(x - s.prevX) * sensitivity;
@@ -392,7 +397,9 @@ WeatherLighting sceneWeather(const HudControls& state, const SkyTextures& sky) {
     lighting.snowfall = lighting.rain * frozen;
     lighting.wet = ramp(.58f, .91f, state.weather) * (1.f - frozen);
     lighting.wind = 1.f + 4.5f * ramp(.30f, .62f, state.weather) - 1.4f * lighting.rain;
-    lighting.fireTarget = 1.f - ramp(.68f, .89f, state.weather) * (1.f - .71f * frozen);
+    // Weather attenuates the requested burn without moving the slider.
+    const float survival = 1.f - ramp(.68f, .89f, state.weather) * (1.f - .71f * frozen);
+    lighting.fireTarget = state.FirePower() * survival;
     constexpr float pi = 3.141592654f;
     const float headings[] = {-2.51f, 1.45f, 1.21f};
     const Vec3 colors[] = {{4.32f, 3.94f, 3.35f}, {2.75f, 1.55f, .62f}, {.20f, .239f, .305f}};
@@ -1132,13 +1139,14 @@ bool capture(const std::string& name, int w, int h) {
 void run(GLFWwindow* window, State& state, const fs::path& base, const std::string& output,
          bool bench, bool proceduralFire, bool captureHud) {
     auto shader = [&](const char* name) { return (base / "shaders" / name).string(); };
-    Shader terrain, shadow, sky, fire, sparks, rain, puddle, obscurance, atmosphere, contact, bloomDown, bloomUp, finish, noise;
+    Shader terrain, cameraDepth, shadow, sky, fire, sparks, rain, puddle, obscurance, atmosphere, contact, bloomDown, bloomUp, finish, noise;
     Shader rainSurface, rainImpactUpdate, rainSplash;
     WeatherHud hud;
     auto graphics = [&](Shader& s, const char* v, const char* f) {
         if (!s.LoadGraphics(shader(v), shader(f))) throw std::runtime_error(f);
     };
     graphics(terrain,   "land.vert",   "land.frag");
+    graphics(cameraDepth, "land.vert", "opaque.frag");
     graphics(shadow,    "land.vert",   "depth.frag");
     graphics(sky,       "sky.vert",    "sky.frag");
     graphics(fire,      "screen.vert", "fire.frag");
@@ -1232,13 +1240,16 @@ void run(GLFWwindow* window, State& state, const fs::path& base, const std::stri
     fluidParams.wind = {0.16f, 0.0f, 0.04f};
     fluidParams.smokeDensity = 1.15f;
     fluidParams.fireEmission = 1.10f;
-    fluidParams.emberCount = 125;
+    // Simulate the full pool so newly revealed sparks already have trajectories.
+    const int baseEmbers = cachedFire ? 52 : 125;
+    fluidParams.emberCount = int(baseEmbers * HudControls::maxPower);
     float fluidTime = 0.f;
     if (cachedFire) {
-        fluidParams.emberCount = 52;
         fluidParams.lightBounceIterations = 16;
+        SimParams initial = fluidParams;
+        initial.fireIntensity *= state.fireActivity;
         for (int frame = 0; frame < 105; ++frame)
-            fluid.StepEmbers(fluidParams, 1.f / 45.f, float(frame) / 45.f);
+            fluid.StepEmbers(initial, 1.f / 45.f, float(frame) / 45.f);
         fluidTime = state.cacheStart;
         fireCache.Seek(fluidTime);
     } else {
@@ -1299,6 +1310,8 @@ void run(GLFWwindow* window, State& state, const fs::path& base, const std::stri
     glBindBuffer(GL_ARRAY_BUFFER, buffer);
     size_t meadowStart = 0, meadowEnd = 0;
     std::vector<MeshBatch> sceneBatches;
+    struct DrawRange { int first, count; };
+    std::vector<DrawRange> visibleRanges;
     int total = 0, withoutBlossoms = 0, cachedDirectionalCount = 0;
     {
         std::vector<TreeWindRange> trees;
@@ -1399,6 +1412,9 @@ void run(GLFWwindow* window, State& state, const fs::path& base, const std::stri
     bindTexture(16, GL_TEXTURE_2D, rainSurfaceMap);
     terrain.Use();
     terrain.SetFloat("surfaceExtent", rainSurfaceExtent);
+    cameraDepth.Use();
+    cameraDepth.SetFloat("surfaceExtent", rainSurfaceExtent);
+    cameraDepth.SetInt("opaqueOnly", 1);
     GLuint rainImpactMap = texture(7, GL_TEXTURE_2D);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, rainImpactSize, rainImpactSize, 0, GL_RGBA, GL_FLOAT, nullptr);
     sampling(GL_TEXTURE_2D, GL_NEAREST, GL_NEAREST, GL_CLAMP_TO_EDGE);
@@ -1453,6 +1469,7 @@ void run(GLFWwindow* window, State& state, const fs::path& base, const std::stri
         if (advance && (!state.paused || oldWind != environment.wind || oldFire != state.fireActivity)) {
             float simDt = std::min(dt, 1.f / 42.f);
             SimParams frameParams = fluidParams;
+            frameParams.fireIntensity *= state.fireActivity;
             frameParams.wind = {.16f * environment.wind, .0f, .075f * environment.wind};
             frameParams.turbulence = fluidParams.turbulence * (.85f + .15f * environment.wind);
             if (cachedFire) {
@@ -1466,7 +1483,6 @@ void run(GLFWwindow* window, State& state, const fs::path& base, const std::stri
                 if (state.fireActivity > 0.f || oldFire > 0.f)
                     fluid.UpdateCachedLighting(fluidParams, fireCache, environment.wind, state.fireActivity, fluidTime);
             } else {
-                frameParams.fireIntensity *= state.fireActivity;
                 frameParams.fireEmission *= state.fireActivity;
                 if (!state.paused) {
                     fluidTime += simDt;
@@ -1552,41 +1568,64 @@ void run(GLFWwindow* window, State& state, const fs::path& base, const std::stri
             bindTexture(13, GL_TEXTURE_2D, texCliffNrm);
             bindTexture(14, imageArray,    texFloorNrm);
             bindTexture(15, GL_TEXTURE_2D, fluid.GetFireLights());
-            cameraUniforms(terrain, state, w, h, moon, reflection, waterLevel);
-            if (reflection) terrain.SetFloat("reflectionPlane", waterLevel);
-            skyUniforms(terrain, environment);
-            cloudShadowUniforms(terrain, environment);
-            terrain.SetVec3("directLight", environment.direct);
-            terrain.SetVec3("shadowDirection", shadowDirection);
-            terrain.SetFloat("windStrength", environment.wind);
-            terrain.SetFloat("hearthGlow", state.fireActivity);
-            terrain.SetFloat("surfaceWetness", environment.wet);
-            terrain.SetVec3("seasons", environment.seasons);
-            terrain.SetFloat("winter", environment.seasons.z);
-            terrain.SetFloat("leafLoss", environment.leafLoss);
-            terrain.SetFloat("leafFall", environment.leafFall);
-            terrain.SetFloat("bloomPhase", environment.bloomPhase);
-            auto drawRange = [](size_t first, int count) {
-                glDrawElements(GL_TRIANGLES, count, GL_UNSIGNED_INT,
-                               reinterpret_cast<const void*>(first * sizeof(std::uint32_t)));
-            };
             auto view = renderView(state.cam, reflection, waterLevel);
             Vec3 horizontal = view.right * (focal * float(h) / w), vertical = view.up * focal;
             const std::array<Vec3, 4> sides{horizontal - view.front * bounds[0], view.front * bounds[2] - horizontal,
                                             vertical - view.front * bounds[1], view.front * bounds[3] - vertical};
             // Combine consecutive visible tiles and trees in one draw.
+            visibleRanges.clear();
             int first = 0, end = 0;
             const int limit = activeCount();
             for (const auto& batch : sceneBatches) {
                 if (batch.first >= limit) break;
                 if (!batch.visible(view.eye, sides)) continue;
                 if (batch.first != end) {
-                    if (end != first) drawRange(first, end - first);
+                    if (end != first) visibleRanges.push_back({first, end - first});
                     first = batch.first;
                 }
                 end = std::min(limit, batch.first + batch.count);
             }
-            if (end != first) drawRange(first, end - first);
+            if (end != first) visibleRanges.push_back({first, end - first});
+            auto drawVisible = [&] {
+                for (auto range : visibleRanges)
+                    glDrawElements(GL_TRIANGLES, range.count, GL_UNSIGNED_INT,
+                                   reinterpret_cast<const void*>(size_t(range.first) * sizeof(std::uint32_t)));
+            };
+            auto prepareGeometry = [&](Shader& program) {
+                cameraUniforms(program, state, w, h, moon, reflection, waterLevel);
+                program.SetFloat("windStrength", environment.wind);
+                program.SetFloat("winter", environment.seasons.z);
+                program.SetFloat("leafLoss", environment.leafLoss);
+                program.SetFloat("leafFall", environment.leafFall);
+                program.SetFloat("bloomPhase", environment.bloomPhase);
+            };
+
+            if (!reflection) {
+                // Reject hidden fragments before the expensive material and lighting pass.
+                prepareGeometry(cameraDepth);
+                glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+                glEnable(GL_POLYGON_OFFSET_FILL);
+                // Keep GL_LESS and original draw order for coplanar faces. Bias
+                // only the temporary depth so the colour pass writes true depth.
+                glPolygonOffset(0.f, 2.f);
+                drawVisible();
+                glDisable(GL_POLYGON_OFFSET_FILL);
+                glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+                glEnable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+            }
+            prepareGeometry(terrain);
+            constexpr auto uhd = renderPresets[uhdPreset].limit;
+            terrain.SetInt("fineDetail", !reflection && (w >= uhd.width || h >= uhd.height));
+            if (reflection) terrain.SetFloat("reflectionPlane", waterLevel);
+            skyUniforms(terrain, environment);
+            cloudShadowUniforms(terrain, environment);
+            terrain.SetVec3("directLight", environment.direct);
+            terrain.SetVec3("shadowDirection", shadowDirection);
+            terrain.SetFloat("hearthGlow", state.fireActivity);
+            terrain.SetFloat("surfaceWetness", environment.wet);
+            terrain.SetVec3("seasons", environment.seasons);
+            drawVisible();
+            if (!reflection) glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
         };
         auto drawSky = [&](bool reflection, int viewportW, int viewportH) {
             glBindVertexArray(fullscreen);
@@ -1663,9 +1702,7 @@ void run(GLFWwindow* window, State& state, const fs::path& base, const std::stri
         glViewport(0, 0, w, h);
         glBindFramebuffer(GL_FRAMEBUFFER, targets.msaaFbo);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-        glEnable(GL_SAMPLE_ALPHA_TO_COVERAGE);
         drawTerrain(false, {-1.f, -1.f, 1.f, 1.f});
-        glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
         drawSky(false, w, h);
 
         if (visibleWater) {
@@ -1767,7 +1804,7 @@ void run(GLFWwindow* window, State& state, const fs::path& base, const std::stri
         }
 
         // 5. Velocity-Aligned Motion-Blurred GPU Embers Pass
-        int emberCount = int(fluidParams.emberCount * state.fireActivity);
+        int emberCount = int(baseEmbers * state.fireActivity);
         if (emberCount > 0) {
             glEnable(GL_BLEND);
             glBlendEquation(GL_FUNC_ADD);
@@ -1853,7 +1890,7 @@ void run(GLFWwindow* window, State& state, const fs::path& base, const std::stri
         glDrawArrays(GL_TRIANGLES, 0, 3);
 
         auto drawHud = [&] {
-            hud.Draw(layout, display, scene, state.controls);
+            hud.Draw(layout, display, scene, state.controls, state.fireActivity, environment.fireTarget);
         };
         if (captureHud) drawHud();
         if (!output.empty() || state.snap) {
@@ -1901,7 +1938,7 @@ void run(GLFWwindow* window, State& state, const fs::path& base, const std::stri
 
 int main(int argc, char** argv) {
     State state;
-    bool bench = false, proceduralFire = false, captureHud = false;
+    bool bench = false, proceduralFire = false, captureHud = false, use4K = false;
     std::string output;
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -1944,6 +1981,7 @@ int main(int argc, char** argv) {
             }
         }
         else if (arg == "--benchmark") bench = true;
+        else if (arg == "--4k") use4K = true;
         else if (arg == "--procedural-fire") proceduralFire = true;
         else if (arg == "--night") state.controls.dayPhase = 1.f;
         else if (arg == "--capture-ui") captureHud = true;
@@ -1957,7 +1995,7 @@ int main(int argc, char** argv) {
             }
             state.cacheStart = seconds;
         }
-        else if ((arg == "--time" || arg == "--weather" || arg == "--season") && i + 1 < argc) {
+        else if ((arg == "--time" || arg == "--weather" || arg == "--season" || arg == "--fire") && i + 1 < argc) {
             char* end = nullptr;
             const char* text = argv[++i];
             float value = std::strtof(text, &end);
@@ -1966,9 +2004,10 @@ int main(int argc, char** argv) {
                 return 2;
             }
             state.controls.Slider(arg == "--time" ? HudControls::Time :
-                                  arg == "--weather" ? HudControls::Weather : HudControls::Season) = value;
+                                  arg == "--weather" ? HudControls::Weather :
+                                  arg == "--fire" ? HudControls::Fire : HudControls::Season) = value;
         } else {
-            std::cerr << "CampfireMeadow [--time 0..1] [--weather 0..1] [--season 0..1] [--capture output.png [--capture-frames N]] [--capture-ui]"
+            std::cerr << "CampfireMeadow [--time 0..1] [--weather 0..1] [--season 0..1] [--fire 0..1] [--capture output.png [--capture-frames N]] [--capture-ui] [--4k]"
                          " [--side | --close | --orbit degrees [metres]] [--benchmark] [--procedural-fire | --fluid-time seconds] [--night]\n";
             return 2;
         }
@@ -1984,11 +2023,13 @@ int main(int argc, char** argv) {
     glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
     const bool interactive = output.empty() && !bench;
     glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
-    // A title bar can shrink the hidden 1440p capture on a 1440p desktop.
+    // Keep hidden captures at their requested size even on smaller desktops.
     if (!interactive) glfwWindowHint(GLFW_DECORATED, GLFW_FALSE);
     glfwWindowHint(GLFW_SCALE_TO_MONITOR, interactive ? GLFW_TRUE : GLFW_FALSE);
-    GLFWwindow* w = glfwCreateWindow(output.empty() ? defaultWindowWidth : 2560,
-                                     output.empty() ? defaultWindowHeight : 1440, "Campfire Meadow", nullptr, nullptr);
+    RenderSize initialSize{defaultWindowWidth, defaultWindowHeight};
+    if (use4K) state.controls.preset = uhdPreset;
+    if (!output.empty() || (bench && use4K)) initialSize = renderPresets[state.controls.preset].limit;
+    GLFWwindow* w = glfwCreateWindow(initialSize.width, initialSize.height, "Campfire Meadow", nullptr, nullptr);
     if (!w) { glfwTerminate(); return 1; }
     glfwMakeContextCurrent(w);
     glfwSwapInterval(bench ? 0 : 1);

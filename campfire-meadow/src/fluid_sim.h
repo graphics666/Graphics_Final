@@ -114,11 +114,12 @@ public:
     // Reserve more room downwind (+X). Leave a filtering margin even
     // at maximum drift, and spend the remaining texels on the wood.
     Vec3 FlameMin() const { return rawFlame ? Vec3{-.96f, 0.f, -.96f} : Vec3{-1.60f, 0.f, -1.60f}; }
-    Vec3 FlameMax() const { return rawFlame ? Vec3{1.32f, 3.12f, .96f} : Vec3{1.60f, 2.88f, 1.60f}; }
+    Vec3 FlameMax() const { return rawFlame ? Vec3{1.32f, cachedTop, .96f} : Vec3{1.60f, 2.88f, 1.60f}; }
 
 private:
     int flameHeight = 112;
     GLuint rawFlame = 0, fuelTex = 0, sootLut = 0;
+    float cachedTop = 3.12f;
     float previousFlameTime = -1.f;
     GLuint flameTex = 0;
     GLuint flameBounds = 0;
